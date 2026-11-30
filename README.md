@@ -1,0 +1,89 @@
+# LLM Proxy
+
+多模型推理网关：把多个上游推理服务聚合为一个统一入口，带 Web 管理面板。
+支持负载均衡、会话保持、首字节前重试、超时熔断。裸 Python 直跑，无数据库（YAML + JSONL 持久化）。
+
+需求详见 [REQUIREMENTS.md](REQUIREMENTS.md)。
+
+## 快速开始
+
+```bash
+python -m pip install -r requirements.txt   # Python >= 3.12
+python main.py
+```
+
+- **数据面（代理 API）**：`http://127.0.0.1:8000` — 供调用方接入，可绑 `0.0.0.0`
+- **管理面（WebUI）**：`http://127.0.0.1:8500` — 仅本机可访问，配置渠道 / Key / 日志 / Playground
+
+首次启动自动生成 `data/` 目录骨架。打开管理面板 → 「渠道管理」新增渠道 → 「Key 管理」生成密钥 → 用该 Key 调用数据面。
+
+## 环境变量
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `PROXY_HOST` / `PROXY_PORT` | `0.0.0.0` / `8000` | 数据面绑定 |
+| `ADMIN_HOST` / `ADMIN_PORT` | `127.0.0.1` / `8500` | 管理面绑定 |
+| `ADMIN_PASSWORD` | 空 | 管理口令；为空则仅靠本机绑定保护 |
+| `DATA_DIR` | `./data` | 配置/会话/日志目录 |
+| `CONNECT_TIMEOUT` / `READ_TIMEOUT` / `STREAM_IDLE_TIMEOUT` | 10 / 120 / 180 | 全局超时（秒），渠道可覆盖 |
+| `MAX_RETRIES` | 2 | 首字节前额外重试次数 |
+| `BREAKER_FAIL_THRESHOLD` / `BREAKER_COOLDOWN` | 3 / 30 | 熔断阈值 / 冷却秒数 |
+| `SESSION_TTL` | 86400 | 会话粘性表 TTL（秒） |
+| `LOAD_CHECK_TIMEOUT` / `LOAD_CHECK_TTL` | 5 / 10 | 负载探测默认超时 / 缓存秒数（渠道可覆盖） |
+
+## 对外端点（虚拟 Key 认证：`Authorization: Bearer sk-proxy-...`）
+
+| 端点 | 说明 |
+|---|---|
+| `POST /v1/chat/completions` | OpenAI 格式，支持 `stream` |
+| `POST /v1/messages` | Anthropic 格式，支持 `stream` |
+| `POST /v1/messages/count_tokens` | 粗估 token 数 |
+| `POST /v1/responses` | OpenAI Responses API |
+| `POST /v1/embeddings` | 向量化 |
+| `GET  /v1/models` | 聚合全部渠道模型 |
+
+跨协议互转：Anthropic 请求可路由到 OpenAI/Gemini/Ollama 上游，反之亦然；无法映射的字段静默丢弃并在响应头 `X-Proxy-Dropped` 告警。
+
+## 上游协议
+
+渠道 `protocol` 支持：`openai`（OpenAI/DeepSeek/Qwen/vLLM…）、`anthropic`、`gemini`、`ollama`。
+渠道 `models` 支持通配符（如 `claude-*`），请求按 `model` 名筛候选渠道。
+
+## 负载探测路由（可选，按渠道配置）
+
+渠道加 `load_check` 配置后，**会话保持未生效时**网关会先 GET 探测接口，响应体**正则匹配才转发**，不匹配则轮询下一个上游：
+
+```yaml
+channels:
+  - name: vllm-pod1
+    protocol: openai
+    base_url: http://vllm-1:8000
+    models: ["qwen-*"]
+    load_check:
+      url: /health?detail=1   # 相对 base_url 或 http(s):// 绝对地址
+      regex: '"queue":\s*0'   # 响应体匹配此正则才放行
+      ttl: 10                 # 探测结果缓存秒数（默认 LOAD_CHECK_TTL）
+      timeout: 5              # 探测超时（默认 LOAD_CHECK_TIMEOUT）
+```
+
+- 会话粘性命中时**跳过探测**（保持期间零开销）
+- 探测不通过 = 上游「忙」：跳过该渠道、不计熔断、不消耗重试预算
+- **所有候选都不匹配** → `503` + `Retry-After` 响应头，客户端 SDK 自动等待重试
+- 不配置 `load_check` 的渠道行为不变；WebUI 渠道表单可配置并「立即测试探测」
+
+## 测试
+
+```bash
+python -m pytest tests/ -v          # 18 项端到端：负载/重试/熔断/会话粘性/协议转换/流式/负载探测
+python tools/mock_upstream.py 9099  # 起一个 mock 上游做手工联调（含 /load 探测端点）
+```
+
+## 数据文件（无数据库）
+
+```
+data/
+  config.yaml        渠道 / 虚拟 Key / 全局默认（WebUI 写回，原子替换）
+  sessions.yaml      链式哈希会话粘性表（带 TTL）
+  state.yaml         轮询指针 / 熔断状态
+  logs/YYYY-MM-DD.jsonl  调用日志（追加写，可 tail/grep）
+```
