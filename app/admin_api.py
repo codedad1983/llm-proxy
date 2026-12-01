@@ -28,6 +28,12 @@ VALIDATOR_NOTES = """\
 def create_admin_app(settings: AppSettings, store: Store, selector: ChannelSelector) -> FastAPI:
     app = FastAPI(title="LLM Proxy (admin)", docs_url=None, redoc_url=None)
 
+    # 每个请求前探测 config.yaml 是否被外部手工修改，保证页面与接口读到最新值
+    @app.middleware("http")
+    async def reload_config(request: Request, call_next):
+        store.reload_config_if_changed()
+        return await call_next(request)
+
     # ---------- 口令校验 ----------
     def check_auth(request: Request) -> bool:
         pwd = settings.admin_password
@@ -52,6 +58,32 @@ def create_admin_app(settings: AppSettings, store: Store, selector: ChannelSelec
         return HTMLResponse(html_path.read_text(encoding="utf-8"))
 
     # ---------- 渠道 CRUD ----------
+    @app.post("/api/channels/fetch-models")
+    async def fetch_models(request: Request):
+        """按表单草稿（尚未保存）的协议 / base_url / key 拉取上游模型列表。"""
+        r = await guard(request)
+        if r:
+            return r
+        body = await request.json()
+        protocol = str(body.get("protocol") or "").strip()
+        base_url = str(body.get("base_url") or "").strip()
+        if protocol not in PROTOCOLS:
+            return JSONResponse({"error": f"protocol 必须是 {'/'.join(PROTOCOLS)}"},
+                                status_code=400)
+        if not base_url:
+            return JSONResponse({"error": "base_url 必填"}, status_code=400)
+        ch = {"protocol": protocol, "base_url": base_url,
+              "api_key": str(body.get("api_key") or "").strip()}
+        # 编辑态 key 输入框留空 = 沿用已保存渠道的 key（页面只显示打码值）
+        if not ch["api_key"] and body.get("name"):
+            saved = selector.get_channel(str(body["name"]).strip())
+            if saved and saved.get("api_key"):
+                ch["api_key"] = saved["api_key"]
+        ms, names, err = await _probe_models(ch)
+        if err:
+            return {"ok": False, "ms": ms, "message": err, "models": []}
+        return {"ok": True, "ms": ms, "models": names}
+
     @app.get("/api/channels")
     async def list_channels(request: Request):
         r = await guard(request)
@@ -69,6 +101,28 @@ def create_admin_app(settings: AppSettings, store: Store, selector: ChannelSelec
             cc["cooling"] = now < b.get("cooldown_until", 0)
             out.append(cc)
         return {"channels": out, "defaults": store.config.get("defaults", {})}
+
+    @app.get("/api/models")
+    async def list_models(request: Request):
+        """Playground 用：汇总所有启用渠道声明的精确模型名（不探测上游）。
+
+        通配符模型名（如 claude-*）不能直接作为请求里的 model，故不列出。
+        """
+        r = await guard(request)
+        if r:
+            return r
+        seen: set[str] = set()
+        models: list[dict] = []
+        for c in store.config.get("channels", []):
+            if not c.get("enabled", True):
+                continue
+            for pat in c.get("models", []) or []:
+                name = str(pat).strip()
+                if not name or "*" in name or "?" in name or name in seen:
+                    continue
+                seen.add(name)
+                models.append({"id": name, "owned_by": c.get("name", "")})
+        return {"models": models}
 
     @app.post("/api/channels")
     async def add_channel(request: Request):
@@ -137,23 +191,10 @@ def create_admin_app(settings: AppSettings, store: Store, selector: ChannelSelec
         ch = selector.get_channel(name)
         if not ch:
             return JSONResponse({"error": "渠道不存在"}, status_code=404)
-        from .adapters import get_adapter
-        adapter = get_adapter(ch.get("protocol", "openai"))
-        t0 = time.time()
-        async with httpx.AsyncClient(timeout=20) as client:
-            try:
-                spec = adapter.models_request(ch)
-                resp = await client.request(spec.method, spec.url, headers=spec.headers,
-                                            timeout=20)
-                ms = int((time.time() - t0) * 1000)
-                if resp.status_code >= 400:
-                    return {"ok": False, "ms": ms,
-                            "message": f"HTTP {resp.status_code}: {resp.text[:200]}"}
-                names = adapter.parse_models_response(resp.json())
-                return {"ok": True, "ms": ms, "models": names[:50]}
-            except Exception as e:  # noqa: BLE001
-                ms = int((time.time() - t0) * 1000)
-                return {"ok": False, "ms": ms, "message": str(e)[:200]}
+        ms, names, err = await _probe_models(ch)
+        if err:
+            return {"ok": False, "ms": ms, "message": err}
+        return {"ok": True, "ms": ms, "models": names[:50]}
 
     @app.post("/api/channels/{name}/loadcheck")
     async def test_loadcheck(name: str, request: Request):
@@ -319,6 +360,36 @@ def create_admin_app(settings: AppSettings, store: Store, selector: ChannelSelec
             return StreamingResponse(relay(), media_type="text/event-stream")
 
     return app
+
+
+def _new_http_client(timeout: float) -> httpx.AsyncClient:
+    """独立出来便于测试注入 MockTransport。"""
+    return httpx.AsyncClient(timeout=timeout)
+
+
+async def _probe_models(ch: dict, timeout: float = 20
+                        ) -> tuple[int, list[str], str | None]:
+    """调用上游模型列表接口，返回 (耗时ms, 模型名列表, 错误信息)。"""
+    from .adapters import get_adapter
+
+    t0 = time.time()
+    try:
+        adapter = get_adapter(ch.get("protocol", "openai"))
+        spec = adapter.models_request(ch)
+        async with _new_http_client(timeout) as client:
+            resp = await client.request(spec.method, spec.url, headers=spec.headers,
+                                        timeout=timeout)
+        ms = int((time.time() - t0) * 1000)
+        if resp.status_code >= 400:
+            return ms, [], f"HTTP {resp.status_code}: {resp.text[:200]}"
+        try:
+            data = resp.json()
+        except ValueError as e:
+            return ms, [], f"上游响应不是 JSON: {e}"
+        names = [n for n in (str(x).strip() for x in adapter.parse_models_response(data)) if n]
+        return ms, list(dict.fromkeys(names))[:500], None
+    except Exception as e:  # noqa: BLE001
+        return int((time.time() - t0) * 1000), [], str(e)[:200]
 
 
 def _validate_channel(body: dict) -> str | None:

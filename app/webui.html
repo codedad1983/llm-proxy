@@ -14,13 +14,15 @@
   th,td{border:1px solid #e5e7eb;padding:6px 8px;font-size:13px;text-align:left}
   button{cursor:pointer}
   [x-cloak]{display:none}
+  /* 横向全部自适应窗口宽度 */
+  main{width:100%;box-sizing:border-box}
 </style>
 </head>
 <body>
 <div x-data="app()" x-init="init()" x-cloak class="fallback">
 
   <!-- 登录 -->
-  <div x-show="!authed" class="max-w-sm mx-auto mt-24 p-6 bg-white rounded-xl shadow space-y-3">
+  <div x-show="!authed" class="w-11/12 sm:w-1/2 lg:w-1/3 mx-auto mt-24 p-6 bg-white rounded-xl shadow space-y-3">
     <h1 class="text-lg font-bold">LLM Proxy 管理面板</h1>
     <p class="text-sm text-gray-500">输入管理口令（环境变量 ADMIN_PASSWORD；未设置则直接点登录）</p>
     <input type="password" x-model="pwd" @keyup.enter="login()" placeholder="管理口令"
@@ -43,20 +45,26 @@
     </header>
 
     <!-- ============ 渠道管理 ============ -->
-    <main x-show="tab==='channels'" class="p-5 max-w-6xl mx-auto">
+    <main x-show="tab==='channels'" class="p-4 sm:p-5 w-full">
       <div class="flex items-center mb-3">
         <h2 class="text-base font-bold">渠道管理</h2>
-        <button @click="openChannelForm()" class="ml-auto bg-blue-600 text-white text-sm px-3 py-1.5 rounded">+ 新增渠道</button>
+        <button @click="loadChannels()" class="ml-auto mr-2 text-sm text-gray-600 border rounded px-3 py-1.5 hover:bg-gray-50"
+                title="重新读取 config.yaml（手工改文件后点此）">↻ 刷新</button>
+        <button @click="openChannelForm()" class="bg-blue-600 text-white text-sm px-3 py-1.5 rounded">+ 新增渠道</button>
       </div>
-      <table class="bg-white rounded overflow-hidden">
+      <table class="bg-white rounded overflow-hidden w-full table-fixed">
+        <colgroup>
+          <col style="width:12%"><col style="width:9%"><col style="width:24%">
+          <col style="width:25%"><col style="width:6%"><col style="width:9%"><col style="width:15%">
+        </colgroup>
         <thead><tr class="bg-gray-50"><th>名称</th><th>协议</th><th>Base URL</th><th>模型</th><th>权重</th><th>状态</th><th>操作</th></tr></thead>
         <tbody>
         <template x-for="c in channels" :key="c.name">
           <tr>
             <td x-text="c.name"></td>
             <td><span class="px-1.5 py-0.5 rounded text-xs bg-gray-100" x-text="c.protocol"></span></td>
-            <td class="max-w-xs truncate" x-text="c.base_url"></td>
-            <td class="max-w-xs"><span class="text-xs" x-text="(c.models||[]).join(', ')"></span></td>
+            <td class="w-full truncate" :title="c.base_url" x-text="c.base_url"></td>
+            <td class="w-full truncate" :title="(c.models||[]).join(', ')"><span class="text-xs" x-text="(c.models||[]).join(', ')"></span></td>
             <td x-text="c.weight"></td>
             <td>
               <span x-show="c.enabled && !c.cooling" class="text-xs text-green-600">启用</span>
@@ -83,22 +91,41 @@
 
       <!-- 渠道表单 -->
       <div x-show="chForm.show" class="fixed inset-0 bg-black/30 flex items-center justify-center z-50" x-cloak>
-        <div class="bg-white rounded-xl p-5 w-[540px] max-h-[90vh] overflow-y-auto space-y-3">
+        <div class="bg-white rounded-xl p-4 sm:p-5 w-[min(94vw,720px)] max-h-[90vh] overflow-y-auto space-y-3">
           <h3 class="font-bold" x-text="chForm.editing?'编辑渠道':'新增渠道'"></h3>
           <div class="grid grid-cols-2 gap-3 text-sm">
             <label class="block">名称<input x-model="chForm.f.name" class="w-full border rounded px-2 py-1.5" :disabled="chForm.editing"></label>
             <label class="block">协议
-              <select x-model="chForm.f.protocol" class="w-full border rounded px-2 py-1.5">
+              <select x-model="chForm.f.protocol" @change="clearFetchedModels()" class="w-full border rounded px-2 py-1.5">
                 <option value="openai">openai（OpenAI兼容）</option>
                 <option value="anthropic">anthropic</option>
                 <option value="gemini">gemini</option>
                 <option value="ollama">ollama</option>
               </select>
             </label>
-            <label class="block col-span-2">Base URL<input x-model="chForm.f.base_url" class="w-full border rounded px-2 py-1.5" placeholder="https://api.deepseek.com"></label>
+            <label class="block col-span-2">Base URL<input x-model="chForm.f.base_url" @change="clearFetchedModels()" class="w-full border rounded px-2 py-1.5" placeholder="https://api.deepseek.com"></label>
             <label class="block col-span-2">API Key<input x-model="chForm.f.api_key" class="w-full border rounded px-2 py-1.5" :placeholder="chForm.editing?'留空则保持原 key 不变':'sk-…（Ollama 可留空）'"></label>
-            <label class="block col-span-2">模型列表（逗号分隔，支持通配符）
-              <input x-model="chForm.modelsStr" class="w-full border rounded px-2 py-1.5" placeholder="deepseek-chat, deepseek-reasoner"></label>
+            <label class="block col-span-2">模型列表（逗号分隔，支持通配符；也可从接口获取后单选）
+              <span class="flex gap-2">
+                <input x-model="chForm.modelsStr" class="flex-1 border rounded px-2 py-1.5" placeholder="deepseek-chat, deepseek-reasoner">
+                <button type="button" @click="fetchModels()" :disabled="chForm.modelFetch.running"
+                        class="shrink-0 border rounded px-2 py-1 text-xs text-blue-600 disabled:text-gray-400"
+                        x-text="chForm.modelFetch.running?'获取中…':'↻ 从接口获取模型'"></button>
+              </span>
+            </label>
+            <div class="col-span-2" x-show="chForm.modelFetch.models.length || chForm.modelFetch.message" x-cloak>
+              <label class="block text-xs text-gray-600">接口返回的模型（单选，选中后填入上方模型列表）
+                <select x-model="chForm.modelFetch.selected" @change="pickModel()"
+                        class="w-full border rounded px-2 py-1.5 text-sm">
+                  <option value="">— 请选择一个模型 —</option>
+                  <template x-for="m in chForm.modelFetch.models" :key="m">
+                    <option :value="m" x-text="m"></option>
+                  </template>
+                </select>
+              </label>
+              <p class="text-xs mt-1" :class="chForm.modelFetch.ok?'text-green-600':'text-red-500'"
+                 x-text="chForm.modelFetch.message"></p>
+            </div>
             <label class="block">权重<input type="number" min="1" x-model.number="chForm.f.weight" class="w-full border rounded px-2 py-1.5"></label>
             <label class="block">读超时（秒，选填）<input type="number" x-model="chForm.readTimeout" class="w-full border rounded px-2 py-1.5" placeholder="留空使用全局"></label>
             <label class="flex items-center gap-2"><input type="checkbox" x-model="chForm.f.enabled"> 启用</label>
@@ -129,7 +156,7 @@
     </main>
 
     <!-- ============ Key 管理 ============ -->
-    <main x-show="tab==='keys'" class="p-5 max-w-5xl mx-auto">
+    <main x-show="tab==='keys'" class="p-4 sm:p-5 w-full">
       <h2 class="text-base font-bold mb-3">虚拟 Key 管理（发给团队成员的代理密钥）</h2>
       <div class="flex gap-2 mb-3 text-sm">
         <input x-model="newKeyName" placeholder="Key 名称（如 zhangsan-dev）" class="border rounded px-2 py-1.5">
@@ -141,7 +168,11 @@
         <button class="ml-2 text-blue-600" @click="copyText(createdKey)">复制</button>
         <button class="ml-2 text-gray-500" @click="createdKey=''">关闭</button>
       </div>
-      <table class="bg-white rounded overflow-hidden">
+      <table class="bg-white rounded overflow-hidden w-full table-fixed">
+        <colgroup>
+          <col style="width:16%"><col style="width:22%"><col style="width:24%">
+          <col style="width:10%"><col style="width:10%"><col style="width:9%"><col style="width:9%">
+        </colgroup>
         <thead><tr class="bg-gray-50"><th>名称</th><th>Key（打码）</th><th>备注</th><th>今日调用</th><th>今日 tokens</th><th>状态</th><th>操作</th></tr></thead>
         <tbody>
         <template x-for="k in keys" :key="k.name">
@@ -164,7 +195,7 @@
     </main>
 
     <!-- ============ 调用日志 ============ -->
-    <main x-show="tab==='logs'" class="p-5 max-w-6xl mx-auto">
+    <main x-show="tab==='logs'" class="p-4 sm:p-5 w-full">
       <div class="flex items-center gap-2 mb-3 flex-wrap text-sm">
         <h2 class="text-base font-bold mr-2">调用日志</h2>
         <select x-model="logFilter.date" @change="loadLogs(0)" class="border rounded px-2 py-1">
@@ -186,7 +217,12 @@
         <span class="text-xs text-gray-400" x-text="`共 ${logTotal} 条`"></span>
         <button @click="clearLogs()" class="ml-auto text-xs text-red-500">清空日志</button>
       </div>
-      <table class="bg-white rounded overflow-hidden">
+      <table class="bg-white rounded overflow-hidden w-full table-fixed">
+        <colgroup>
+          <col style="width:13%"><col style="width:8%"><col style="width:12%"><col style="width:11%">
+          <col style="width:9%"><col style="width:5%"><col style="width:6%"><col style="width:6%">
+          <col style="width:6%"><col style="width:24%">
+        </colgroup>
         <thead><tr class="bg-gray-50"><th>时间</th><th>Key</th><th>端点</th><th>模型</th><th>渠道</th><th>流式</th><th>状态</th><th>耗时</th><th>tokens</th><th>轨迹/错误</th></tr></thead>
         <tbody>
         <template x-for="(l,i) in logs" :key="i">
@@ -200,7 +236,7 @@
             <td class="text-xs"><span :class="l.status===200?'text-green-600':'text-red-500'" x-text="l.status"></span></td>
             <td class="text-xs" x-text="l.total_ms+'ms'"></td>
             <td class="text-xs" x-text="(l.usage&&l.usage.total_tokens)||0"></td>
-            <td class="text-xs max-w-md">
+            <td class="text-xs w-full truncate" :title="(l.attempts||[]).map(a=>`${a.channel}:${a.outcome}${a.error?'('+a.error.slice(0,60)+')':''}`).join(' → ')">
               <span x-text="(l.attempts||[]).map(a=>`${a.channel}:${a.outcome}${a.error?'('+a.error.slice(0,60)+')':''}`).join(' → ')"></span>
               <span class="text-orange-500" x-show="l.dropped" x-text="' 丢弃:'+l.dropped"></span>
             </td>
@@ -216,7 +252,7 @@
     </main>
 
     <!-- ============ Playground ============ -->
-    <main x-show="tab==='play'" class="p-5 max-w-4xl mx-auto space-y-3">
+    <main x-show="tab==='play'" class="p-4 sm:p-5 w-full space-y-3">
       <h2 class="text-base font-bold">在线调试 Playground（经本机服务端口走真实链路）</h2>
       <div class="flex gap-2 flex-wrap text-sm">
         <select x-model="pg.endpoint" class="border rounded px-2 py-1.5">
@@ -227,7 +263,17 @@
         <select x-model="pg.key" class="border rounded px-2 py-1.5">
           <template x-for="k in keys" :key="k.name"><option :value="k.name" x-text="'Key: '+k.name"></option></template>
         </select>
-        <input x-model="pg.model" placeholder="model（如 gpt-4o-mini）" class="border rounded px-2 py-1.5 w-48">
+        <select x-model="pg.model" class="border rounded px-2 py-1.5 min-w-[12rem] flex-1 sm:flex-none sm:w-64" title="代理支持的模型（来自已启用渠道）">
+          <option value="">选择模型…</option>
+          <template x-for="m in pg.models" :key="m.id">
+            <option :value="m.id" x-text="m.id + ' (' + m.owned_by + ')'"></option>
+          </template>
+          <option value="__custom__">✎ 自定义（手工输入）</option>
+        </select>
+        <input x-show="pg.model==='__custom__'" x-model="pg.customModel" placeholder="手工输入 model"
+               class="border rounded px-2 py-1.5 min-w-[10rem] flex-1 sm:flex-none sm:w-48">
+        <button @click="loadModels()" class="text-sm text-gray-600 border rounded px-2 py-1.5 hover:bg-gray-50"
+                title="重新读取渠道配置中的模型列表">↻</button>
         <label class="flex items-center gap-1"><input type="checkbox" x-model="pg.stream"> 流式</label>
         <button @click="runPlayground()" :disabled="pg.running" class="bg-blue-600 text-white px-3 py-1.5 rounded"
                 x-text="pg.running?'请求中…':'发送'"></button>
@@ -250,11 +296,12 @@ function app(){
     testResults:{},
     chForm:{show:false, editing:false, err:'', modelsStr:'', readTimeout:'',
             lcUrl:'', lcRegex:'', lcTtl:'', lcTimeout:'',
+            modelFetch:{running:false, ok:false, models:[], selected:'', message:''},
             f:{name:'', protocol:'openai', base_url:'', api_key:'', weight:1, enabled:true}},
     lcTest:{running:false, result:null},
     logs:[], logTotal:0, logOffset:0, logDates:[],
     logFilter:{date:'', channel:'', key:'', status:''},
-    pg:{endpoint:'openai_chat', key:'', model:'', stream:true, prompt:'', output:'', running:false},
+    pg:{endpoint:'openai_chat', key:'', model:'', models:[], customModel:'', stream:true, prompt:'', output:'', running:false},
 
     hdrs(){ const h={'Content-Type':'application/json'}; if(this.pwd) h['X-Admin-Password']=this.pwd; return h; },
     async api(path, opts={}){
@@ -269,7 +316,7 @@ function app(){
     },
     async login(){ this.loginErr=''; this.authed=true;
       try{ await this.refreshAll(); }catch(e){} },
-    async refreshAll(){ await Promise.all([this.loadChannels(), this.loadKeys(), this.loadStatus()]); },
+    async refreshAll(){ await Promise.all([this.loadChannels(), this.loadKeys(), this.loadModels(), this.loadStatus()]); },
     async loadStatus(){
       try{ const s=await (await this.api('/api/status')).json();
         this.statusLine=`渠道 ${s.channels} · 会话 ${s.sessions}`;
@@ -280,6 +327,7 @@ function app(){
     async loadChannels(){ this.channels=(await (await this.api('/api/channels')).json()).channels||[]; },
     openChannelForm(c){
       this.chForm.err=''; this.lcTest={running:false, result:null};
+      this.chForm.modelFetch={running:false, ok:false, models:[], selected:'', message:''};
       if(c){ this.chForm.editing=true;
         this.chForm.f={name:c.name, protocol:c.protocol, base_url:c.base_url, api_key:'',
                        weight:c.weight||1, enabled:c.enabled!==false};
@@ -293,6 +341,33 @@ function app(){
         this.chForm.modelsStr=''; this.chForm.readTimeout='';
         this.chForm.lcUrl=''; this.chForm.lcRegex=''; this.chForm.lcTtl=''; this.chForm.lcTimeout=''; }
       this.chForm.show=true;
+    },
+    clearFetchedModels(){
+      this.chForm.modelFetch={running:false, ok:false, models:[], selected:'', message:''};
+    },
+    async fetchModels(){
+      const f=this.chForm.f;
+      if(!(f.base_url||'').trim()){
+        this.chForm.modelFetch={running:false, ok:false, models:[], selected:'', message:'请先填写 Base URL'};
+        return;
+      }
+      this.chForm.modelFetch={running:true, ok:false, models:[], selected:'', message:''};
+      try{
+        const r=await this.api('/api/channels/fetch-models',{method:'POST', body:JSON.stringify({
+          name:f.name, protocol:f.protocol, base_url:f.base_url, api_key:f.api_key})});
+        const d=await r.json();
+        if(!r.ok || !d.ok) throw new Error(d.error||d.message||'获取失败');
+        const models=d.models||[];
+        this.chForm.modelFetch={running:false, ok:models.length>0, models, selected:'',
+          message:models.length?`获取成功：${models.length} 个模型 · ${d.ms}ms`:'接口返回 0 个模型，请检查地址/密钥'};
+      }catch(e){
+        this.chForm.modelFetch={running:false, ok:false, models:[], selected:'',
+          message:'获取失败：'+(e.message||e)};
+      }
+    },
+    pickModel(){
+      if(this.chForm.modelFetch.selected)
+        this.chForm.modelsStr=this.chForm.modelFetch.selected;
     },
     async saveChannel(){
       const f=this.chForm.f;
@@ -308,7 +383,7 @@ function app(){
                              {method:this.chForm.editing?'PUT':'POST', body:JSON.stringify(body)});
       const d=await r.json();
       if(!r.ok){ this.chForm.err=d.error||'保存失败'; return; }
-      this.chForm.show=false; this.loadChannels();
+      this.chForm.show=false; this.loadChannels(); this.loadModels();
     },
     async testLoadCheck(){
       this.lcTest={running:true, result:null};
@@ -339,11 +414,12 @@ function app(){
       await this.api(`/api/channels/${c.name}`,{method:'PUT',
         body:JSON.stringify({protocol:c.protocol, base_url:c.base_url, models:c.models,
                              weight:c.weight, enabled:!c.enabled})});
-      this.loadChannels();
+      this.loadChannels(); this.loadModels();
     },
     async deleteChannel(name){
       if(!confirm(`确认删除渠道 ${name}？`)) return;
-      await this.api(`/api/channels/${name}`,{method:'DELETE'}); this.loadChannels();
+      await this.api(`/api/channels/${name}`,{method:'DELETE'});
+      this.loadChannels(); this.loadModels();
     },
     async testChannel(name){
       this.testResults[name]={testing:true};
@@ -384,9 +460,18 @@ function app(){
     },
 
     // ---- Playground ----
+    async loadModels(){
+      const d=await (await this.api('/api/models')).json();
+      this.pg.models=d.models||[];
+      const ids=this.pg.models.map(m=>m.id);
+      if(this.pg.model && this.pg.model!=='__custom__' && !ids.includes(this.pg.model)) this.pg.model='';
+      if(!this.pg.model && ids.length) this.pg.model=ids[0];
+    },
     async runPlayground(){
       this.pg.running=true; this.pg.output='';
-      const body={endpoint:this.pg.endpoint, key:this.pg.key, model:this.pg.model,
+      const model=this.pg.model==='__custom__'?this.pg.customModel:this.pg.model;
+      if(!model){ this.pg.output='错误: 请先选择或填写 model'; this.pg.running=false; return; }
+      const body={endpoint:this.pg.endpoint, key:this.pg.key, model:model,
                   stream:this.pg.stream,
                   messages:[{role:'user', content:this.pg.prompt}]};
       try{

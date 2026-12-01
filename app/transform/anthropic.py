@@ -154,7 +154,7 @@ def request_to_ir(body: dict, dropped: Dropped) -> dict:
             ir["reasoning_effort"] = "low" if b < 4096 else ("medium" if b < 16384 else "high")
     if body.get("top_k") is not None:
         anth["top_k"] = body["top_k"]
-        dropped.add("top_k(→目标协议)")
+        dropped.add("top_k(->target_protocol)")
     if body.get("metadata"):
         anth["metadata"] = body["metadata"]
     if body.get("context_management"):
@@ -321,7 +321,7 @@ def request_from_ir(ir: dict, dropped: Dropped) -> dict:
                 out["system"] = out["system"] + "\n\n" + sys_hint
             else:
                 out["system"] = sys_hint
-            dropped.add("response_format.json_object(→system提示)")
+            dropped.add("response_format.json_object(->system_prompt)")
         else:
             dropped.add("response_format")
     if ir.get("n"):

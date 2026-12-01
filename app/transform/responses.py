@@ -130,7 +130,7 @@ def request_to_ir(body: dict, dropped: Dropped) -> dict:
             }
         elif fmt.get("type") in ("json_object", "text"):
             ir["response_format"] = {"type": fmt["type"]}
-        dropped.add("text.format(→response_format)")
+        dropped.add("text.format(->response_format)")
     for k in ("store", "truncation", "user", "metadata", "previous_response_id",
               "include", "parallel_tool_calls", "safety_identifier"):
         if k in body:
@@ -186,7 +186,7 @@ def response_from_ir(chat: dict, dropped: Dropped) -> dict:
         },
     }
     if msg.get("reasoning_content"):
-        dropped.add("reasoning_content(→responses)")
+        dropped.add("reasoning_content(->responses)")
     return out
 
 

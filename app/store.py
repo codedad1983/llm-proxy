@@ -73,14 +73,42 @@ class Store:
         self.config: dict[str, Any] = {}
         self.sessions: dict[str, Any] = {}
         self.state: dict[str, Any] = {}
+        # config.yaml 上次读取时的签名（mtime_ns + size），用于检测外部手工修改
+        self._config_sig: tuple[int, int] = (0, 0)
 
-    # ---------- 启动 ----------
+    # ---------- 启动 / 热加载 ----------
     async def load(self) -> None:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.logs_dir.mkdir(parents=True, exist_ok=True)
         self.config = self._load_yaml(self.config_path, skeleton=True)
         self.sessions = self._load_yaml(self.sessions_path, default={"sessions": {}})
         self.state = self._load_yaml(self.state_path, default={"swrr": {}, "breakers": {}})
+        self._config_sig = self._config_signature()
+
+    def _config_signature(self) -> tuple[int, int]:
+        try:
+            st = self.config_path.stat()
+            return (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return (0, 0)
+
+    def reload_config_if_changed(self) -> bool:
+        """config.yaml 被外部改动则热加载到内存，返回是否发生重载。
+
+        签名不变直接返回（零开销的 stat）。YAML 语法错误时保留内存旧配置、
+        不更新签名，下次请求会重试，避免手工编辑中途把服务打挂。
+        """
+        sig = self._config_signature()
+        if sig == self._config_sig:
+            return False
+        try:
+            data = self._load_yaml(self.config_path, skeleton=True)
+        except Exception:  # noqa: BLE001 手工编辑中的非法 YAML 不应中断服务
+            return False
+        self.config.clear()
+        self.config.update(data)
+        self._config_sig = sig
+        return True
 
     def _load_yaml(self, path: Path, skeleton: bool = False,
                    default: dict | None = None) -> dict:
@@ -95,7 +123,22 @@ class Store:
             data = default if default is not None else self._empty_config()
         if skeleton:
             data = {**self._empty_config(), **data}
+            self._normalize_config(data)
         return data
+
+    @staticmethod
+    def _normalize_config(data: dict) -> None:
+        """把手工编辑时被 YAML 推断成数字的渠道名/Key 统一转成字符串。
+
+        name: 111 会被 yaml.safe_load 读成 int，而 WebUI 经 URL 路径传来的
+        名字是 str，导致按名字查找/删除全部失配。读取时统一规范化即可兼容。
+        """
+        for item in data.get("channels", []) or []:
+            if isinstance(item, dict) and "name" in item:
+                item["name"] = str(item["name"])
+        for item in data.get("keys", []) or []:
+            if isinstance(item, dict) and "key" in item:
+                item["key"] = str(item["key"])
 
     @staticmethod
     def _empty_config() -> dict:
@@ -115,6 +158,7 @@ class Store:
     async def save_config(self) -> None:
         async with self._write_lock:
             self._atomic_write_yaml_sync(self.config_path, self.config)
+            self._config_sig = self._config_signature()
 
     async def save_sessions(self) -> None:
         async with self._write_lock:

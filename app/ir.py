@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 from typing import Any
 
 IR = dict[str, Any]
@@ -26,7 +27,13 @@ class Dropped:
             self.names.append(name)
 
     def header(self) -> str:
-        return ",".join(self.names)
+        # HTTP 响应头按 latin-1 编码：非 ASCII 字符（含字段名里的中文注释）
+        # 会让 Starlette 抛 UnicodeEncodeError，客户端直接收到 500。
+        safe = []
+        for name in self.names:
+            cleaned = re.sub(r"[^\x20-\x7e]+", "_", name).strip("_")
+            safe.append(cleaned or "field")
+        return ",".join(safe)
 
 
 # ---------- 基础工具 ----------

@@ -11,8 +11,10 @@ from pathlib import Path
 import httpx
 import pytest
 
+from app.admin_api import create_admin_app
 from app.config import AppSettings
 from app.engine import ProxyEngine
+from app.ir import Dropped
 from app.selector import ChannelSelector
 from app.store import Store
 
@@ -551,3 +553,213 @@ def test_loadcheck_not_configured(tmp_clean):
     assert status == 200 and chan == "a"
     assert not any(k.endswith("/load") for k in mock.calls), "未配置则不得探测"
     asyncio.run(engine.close())
+
+
+# ============ 渠道表单：按草稿拉取上游模型列表 ============
+
+def build_admin(tmp_path: Path, monkeypatch, mock: MockUpstream):
+    """构造管理面 ASGI client；上游 HTTP 请求走 MockTransport。"""
+    import app.admin_api as admin_api
+
+    settings = make_settings(tmp_path)
+    store = Store(settings.data_dir)
+    asyncio.run(store.load())
+    selector = ChannelSelector(store, settings.breaker_fail_threshold,
+                               settings.breaker_cooldown)
+    monkeypatch.setattr(
+        admin_api, "_new_http_client",
+        lambda timeout: httpx.AsyncClient(transport=httpx.MockTransport(mock.handler)))
+    admin = create_admin_app(settings, store, selector)
+    client = httpx.AsyncClient(transport=httpx.ASGITransport(app=admin),
+                               base_url="http://admin",
+                               headers={"X-Admin-Password": "test"})
+    return client, store
+
+
+# ---------- 19. 未保存的草稿渠道即可拉取模型列表 ----------
+def test_fetch_models_from_draft(tmp_clean, monkeypatch):
+    mock = MockUpstream()
+    client, store = build_admin(tmp_clean, monkeypatch, mock)
+
+    async def run():
+        async with client:
+            return await client.post("/api/channels/fetch-models", json={
+                "name": "", "protocol": "openai", "base_url": "http://up-a",
+                "api_key": "sk-test"})
+
+    r = asyncio.run(run())
+    assert r.status_code == 200
+    d = r.json()
+    assert d["ok"] is True and d["models"] == ["gpt-4o-mini"]
+    assert d["ms"] >= 0
+    assert "http://up-a/v1/models" in mock.calls
+    assert store.config["channels"] == [], "探测草稿不应写库"
+
+
+# ---------- 20. 编辑态 key 留空时沿用已保存渠道的 key ----------
+def test_fetch_models_reuses_saved_key(tmp_clean, monkeypatch):
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.headers.get("authorization", ""))
+        return MockUpstream().handler(request)
+
+    mock = MockUpstream()
+    mock.handler = handler  # type: ignore[method-assign]
+    client, store = build_admin(tmp_clean, monkeypatch, mock)
+    store.config["channels"].append({
+        "name": "a", "protocol": "openai", "base_url": "http://up-a",
+        "api_key": "sk-saved", "models": ["gpt-4o-mini"], "weight": 1, "enabled": True})
+
+    async def run():
+        async with client:
+            return await client.post("/api/channels/fetch-models", json={
+                "name": "a", "protocol": "openai", "base_url": "http://up-a",
+                "api_key": ""})
+
+    d = asyncio.run(run()).json()
+    assert d["ok"] is True
+    assert seen == ["Bearer sk-saved"]
+
+
+# ---------- 21. 参数校验：protocol / base_url ----------
+def test_fetch_models_validation(tmp_clean, monkeypatch):
+    client, _ = build_admin(tmp_clean, monkeypatch, MockUpstream())
+
+    async def run():
+        async with client:
+            bad_proto = await client.post("/api/channels/fetch-models", json={
+                "protocol": "nope", "base_url": "http://up-a"})
+            bad_url = await client.post("/api/channels/fetch-models", json={
+                "protocol": "openai", "base_url": ""})
+            return bad_proto, bad_url
+
+    p, u = asyncio.run(run())
+    assert p.status_code == 400 and "protocol" in p.json()["error"]
+    assert u.status_code == 400 and "base_url" in u.json()["error"]
+
+
+# ---------- 22. X-Proxy-Dropped 必须是 HTTP 头安全的 ASCII ----------
+def test_dropped_header_ascii_safe():
+    d = Dropped()
+    d.add("text.format(→response_format)")
+    d.add("reasoning_content(→responses)")
+    d.add("普通中文字段名")
+    h = d.header()
+    assert all(ord(c) < 128 for c in h), h
+    assert "text.format" in h
+
+
+# ---------- 23~25. config.yaml 外部修改热加载 ----------
+
+def test_reload_config_picks_up_external_edit(tmp_clean, monkeypatch):
+    """手工改 config.yaml 后，管理面接口读到最新渠道，无需重启。"""
+    import yaml
+
+    client, store = build_admin(tmp_clean, monkeypatch, MockUpstream())
+    cfg = store.config_path
+    data = yaml.safe_load(cfg.read_text(encoding="utf-8"))
+    data["channels"] = [{"name": "external", "protocol": "openai",
+                         "base_url": "http://up-a", "models": ["m"],
+                         "weight": 1, "enabled": True}]
+    cfg.write_text(yaml.safe_dump(data, allow_unicode=True), encoding="utf-8")
+
+    async def run():
+        async with client:
+            return await client.get("/api/channels")
+
+    r = asyncio.run(run())
+    assert r.status_code == 200
+    assert [c["name"] for c in r.json()["channels"]] == ["external"]
+
+
+def test_reload_config_ignores_broken_yaml(tmp_clean):
+    """手工编辑过程中的非法 YAML 不得覆盖内存中的有效配置。"""
+    import yaml
+
+    settings = make_settings(tmp_clean)
+    store = Store(settings.data_dir)
+    asyncio.run(store.load())
+    store.config["channels"] = [{"name": "keep", "protocol": "openai",
+                                 "base_url": "http://up-a", "models": ["m"]}]
+    sig = store._config_sig
+    store.config_path.write_text("channels: [unclosed\n", encoding="utf-8")
+    assert store.reload_config_if_changed() is False
+    assert store.config["channels"][0]["name"] == "keep"
+    assert store._config_sig == sig, "非法 YAML 不应更新签名，需保留重试机会"
+
+
+def test_save_config_updates_signature(tmp_clean):
+    """WebUI 自身保存后不得把刚写的内容误判为外部改动。"""
+    settings = make_settings(tmp_clean)
+    store = Store(settings.data_dir)
+    asyncio.run(store.load())
+    store.config["channels"] = [{"name": "saved", "protocol": "openai",
+                                 "base_url": "http://up-a", "models": ["m"]}]
+    asyncio.run(store.save_config())
+    assert store.reload_config_if_changed() is False
+
+
+# ---------- 28. Playground 模型下拉：汇总已启用渠道的精确模型名 ----------
+def test_playground_models_endpoint(tmp_clean, monkeypatch):
+    client, store = build_admin(tmp_clean, monkeypatch, MockUpstream())
+    store.config["channels"] = [
+        {"name": "a", "protocol": "openai", "base_url": "http://up-a",
+         "models": ["m1", "dup", "wild-*"]},
+        {"name": "b", "protocol": "openai", "base_url": "http://up-b",
+         "models": ["dup", "m2"]},
+        {"name": "off", "protocol": "openai", "base_url": "http://up-c",
+         "models": ["hidden"], "enabled": False},
+    ]
+
+    async def run():
+        async with client:
+            return await client.get("/api/models")
+
+    r = asyncio.run(run())
+    assert r.status_code == 200
+    d = r.json()["models"]
+    assert [m["id"] for m in d] == ["m1", "dup", "m2"]
+    assert all(m["owned_by"] in ("a", "b") for m in d)
+
+
+# ---------- 26~27. YAML 数字型 name 规范化（WebUI 可按名查找/删除） ----------
+
+def test_numeric_channel_name_normalized_on_load(tmp_clean):
+    """"name: 111" 被 YAML 读成 int，加载后必须统一为 str。"""
+    import yaml
+
+    settings = make_settings(tmp_clean)
+    settings.data_dir.mkdir(parents=True, exist_ok=True)
+    (settings.data_dir / "config.yaml").write_text(
+        "channels:\n- name: 111\n  protocol: openai\n"
+        "  base_url: http://up-a\n  models: [m]\nkeys: []\n", encoding="utf-8")
+    store = Store(settings.data_dir)
+    asyncio.run(store.load())
+    assert store.config["channels"][0]["name"] == "111"
+    assert isinstance(store.config["channels"][0]["name"], str)
+
+
+def test_numeric_named_channel_can_be_found_and_deleted(tmp_clean, monkeypatch):
+    """数字名渠道在管理面可以测试（按名查找）和删除。"""
+    import yaml
+
+    client, store = build_admin(tmp_clean, monkeypatch, MockUpstream())
+    cfg = store.config_path
+    cfg.write_text(
+        "channels:\n- name: 111\n  protocol: openai\n"
+        "  base_url: http://up-a\n  models: [gpt-4o-mini]\nkeys: []\n", encoding="utf-8")
+
+    async def run():
+        async with client:
+            listed = await client.get("/api/channels")
+            tested = await client.post("/api/channels/111/test")
+            deleted = await client.delete("/api/channels/111")
+            after = await client.get("/api/channels")
+            return listed, tested, deleted, after
+
+    listed, tested, deleted, after = asyncio.run(run())
+    assert [c["name"] for c in listed.json()["channels"]] == ["111"]
+    assert tested.status_code == 200 and tested.json()["ok"] is True
+    assert deleted.json()["ok"] is True
+    assert after.json()["channels"] == [], "数字名渠道必须能被真正删除"

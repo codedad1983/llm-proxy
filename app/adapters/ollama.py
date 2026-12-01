@@ -43,7 +43,7 @@ def _ir_to_ollama(ir: dict, dropped: Dropped) -> dict:
                         _, b64 = data_url_to_parts(url)
                         images.append(b64)
                     else:
-                        dropped.add("image_url(非data-url)")
+                        dropped.add("image_url(not-data-url)")
             out["content"] = "".join(texts)
             if images:
                 out["images"] = images

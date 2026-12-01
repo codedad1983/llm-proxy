@@ -17,6 +17,8 @@ python main.py
 
 首次启动自动生成 `data/` 目录骨架。打开管理面板 → 「渠道管理」新增渠道 → 「Key 管理」生成密钥 → 用该 Key 调用数据面。
 
+渠道表单的「模型列表」可手工填写（支持通配符），也可点「从接口获取模型」：按当前表单的协议 / Base URL / API Key 请求上游模型列表接口（OpenAI `/v1/models`、Anthropic `/v1/models`、Gemini `/v1beta/models`、Ollama `/api/tags`），下拉单选后自动填入，无需先保存渠道；编辑态 API Key 留空时沿用已保存的 Key。
+
 ## 环境变量
 
 | 变量 | 默认 | 说明 |
@@ -74,7 +76,7 @@ channels:
 ## 测试
 
 ```bash
-python -m pytest tests/ -v          # 18 项端到端：负载/重试/熔断/会话粘性/协议转换/流式/负载探测
+python -m pytest tests/ -v          # 21 项端到端：负载/重试/熔断/会话粘性/协议转换/流式/负载探测/模型列表拉取
 python tools/mock_upstream.py 9099  # 起一个 mock 上游做手工联调（含 /load 探测端点）
 ```
 
@@ -82,8 +84,16 @@ python tools/mock_upstream.py 9099  # 起一个 mock 上游做手工联调（含
 
 ```
 data/
-  config.yaml        渠道 / 虚拟 Key / 全局默认（WebUI 写回，原子替换）
+  config.yaml        渠道 / 虚拟 Key / 全局默认（WebUI 写回，原子替换；手工编辑自动热加载，无需重启）
   sessions.yaml      链式哈希会话粘性表（带 TTL）
   state.yaml         轮询指针 / 熔断状态
   logs/YYYY-MM-DD.jsonl  调用日志（追加写，可 tail/grep）
 ```
+
+手工修改 `config.yaml` 后，下一次请求（管理面或数据面）会自动检测文件变化并重载，渠道页点「↻ 刷新」即可看到最新值。编辑过程中的非法 YAML 会被忽略并保留内存中的有效配置，修好后无需重启即自动生效。
+
+手工编辑时渠道名建议加引号，例如 `name: "111"`：YAML 会把裸 `111` 解析成整数，程序虽已在读取时自动转成字符串兼容，但加引号可避免歧义。渠道名中含 `:` 等字符时同样建议加引号。
+
+Playground 的模型下拉来自所有已启用渠道声明的精确模型名（`GET /api/models`，改动渠道后自动刷新，也可点模型框旁的 ↻）。通配符模型名（如 `claude-*`）不会出现在下拉中，可选「✎ 自定义」手工输入。
+
+WebUI 布局横向自适应窗口宽度：各页面铺满视口，表格用百分比列宽随窗口缩放，弹窗按视口比例伸缩。

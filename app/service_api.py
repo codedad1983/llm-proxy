@@ -14,6 +14,12 @@ from .store import Store
 def create_service_app(engine: ProxyEngine, store: Store) -> FastAPI:
     app = FastAPI(title="LLM Proxy (data plane)", docs_url=None, redoc_url=None)
 
+    # 配置热加载：手工改 config.yaml 后，代理路由下一次请求即生效
+    @app.middleware("http")
+    async def reload_config(request: Request, call_next):
+        store.reload_config_if_changed()
+        return await call_next(request)
+
     def auth(request: Request) -> tuple[str, JSONResponse | None]:
         """校验虚拟 Key，返回 (key_name, error)。"""
         api_key = ""
