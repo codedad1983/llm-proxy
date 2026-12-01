@@ -11,7 +11,6 @@
     "fetch-python": "node scripts/fetch-python.js",
     "prepare-deps": "node scripts/prepare-deps.js",
     "dist": "npm run fetch-python && npm run prepare-deps && electron-builder",
-    "dist:system": "electron-builder",
     "dist:win": "npm run fetch-python && npm run prepare-deps && electron-builder --win",
     "dist:linux": "npm run fetch-python && npm run prepare-deps && electron-builder --linux",
     "dist:mac": "npm run fetch-python && npm run prepare-deps && electron-builder --mac"

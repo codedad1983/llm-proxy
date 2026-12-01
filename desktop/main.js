@@ -2,12 +2,12 @@
  * LLM Proxy 桌面版（本地工作模式）
  *
  * 职责：
- *  1. 解析可用的 Python（打包内嵌 → 环境变量 → 系统 PATH）
- *  2. 首次运行自动 pip install -r requirements.txt
- *  3. 以 `python main.py --local` 启动侧车进程（仅绑 127.0.0.1）
- *  4. 健康检查通过后打开管理面板窗口
- *  5. 窗口/应用退出时回收子进程，避免留下孤儿进程
+ *  1. 使用安装包内嵌的 Python（resources/python，构建时由 python-build-standalone 提供）
+ *  2. 以 `python main.py --local` 启动侧车进程（仅绑 127.0.0.1）
+ *  3. 健康检查通过后打开管理面板窗口
+ *  4. 窗口/应用退出时回收子进程，避免留下孤儿进程
  *
+ * 全内嵌零依赖：不探测、不借用、不安装系统 Python，目标机器无需任何运行时。
  * 数据目录用 Electron userData，用户配置与安装位置解耦。
  */
 const { app, BrowserWindow, shell, dialog, Menu } = require("electron");
@@ -24,9 +24,9 @@ let win = null;
 let pyProc = null;
 let quitting = false;
 
-// ---------- Python 解析 ----------
+// ---------- 资源路径 ----------
 function resourceRoot() {
-  // 打包后：process.resourcesPath；开发时：desktop/
+  // 打包后：process.resourcesPath；开发时：仓库根
   return app.isPackaged ? process.resourcesPath : path.join(__dirname, "..");
 }
 
@@ -37,46 +37,39 @@ function appSourceDir() {
     : path.join(__dirname, "..");
 }
 
-function candidatePythons() {
-  const list = [];
-  if (process.env.PYTHON_PATH) list.push(process.env.PYTHON_PATH);
-  // 内嵌 Python：desktop/python/（打包时可选放入 python-build-standalone）
-  const emb = app.isPackaged
-    ? path.join(resourceRoot(), "python")
+// ---------- 内嵌 Python（唯一来源，不回退系统 Python） ----------
+function embeddedPython() {
+  const root = resourceRoot();
+  const pyDir = app.isPackaged
+    ? path.join(root, "python")
     : path.join(__dirname, "python");
-  const exe = process.platform === "win32" ? "python.exe" : "python3";
-  list.push(path.join(emb, exe), path.join(emb, "bin", exe));
-  list.push(process.platform === "win32" ? "python" : "python3");
-  list.push(process.platform === "win32" ? "py" : "python");
-  return list;
-}
-
-function resolvePython() {
-  for (const c of candidatePythons()) {
-    if (!c) continue;
-    const isAbs = path.isAbsolute(c);
-    if (isAbs && !fs.existsSync(c)) continue;
-    try {
-      const out = execFileSync(c, ["-c", "import sys;print(sys.version)"], {
-        encoding: "utf8",
-        timeout: 15000,
-      });
-      const ver = (out || "").trim();
-      const major = Number((ver.match(/^(\d+)/) || [])[1] || 0);
-      if (major >= 3) {
-        // 内嵌 python 目录命中即标记：依赖已随包预装，禁 pip --user 污染
-        const embedded = isAbs &&
-          path.dirname(c).toLowerCase().includes(path.join("resources", "python").toLowerCase());
-        return { bin: c, version: ver.split("\n")[0], embedded };
-      }
-    } catch (e) {
-      continue;
+  const names = process.platform === "win32"
+    ? ["python.exe"]
+    : ["python3", "python"];
+  const dirs = process.platform === "win32" ? [""] : ["bin", ""];
+  for (const d of dirs) {
+    for (const n of names) {
+      const p = path.join(pyDir, d, n);
+      if (fs.existsSync(p)) return p;
     }
   }
   return null;
 }
 
-// 依赖检测：能 import 项目关键模块就认为就绪
+function pythonWorks(pyBin) {
+  try {
+    const out = execFileSync(pyBin, ["-c", "import sys;print(sys.version)"], {
+      encoding: "utf8",
+      timeout: 20000,
+    });
+    const major = Number(((out || "").match(/^(\d+)/) || [])[1] || 0);
+    return major >= 3 ? (out || "").trim().split("\n")[0] : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+// 依赖检测：能 import 项目关键模块就认为就绪（构建时已预装，正常必然通过）
 function depsReady(pyBin) {
   const code =
     "import importlib.util,sys;" +
@@ -88,30 +81,6 @@ function depsReady(pyBin) {
   } catch (e) {
     return false;
   }
-}
-
-function installDeps(pyBin, srcDir, onLine) {
-  return new Promise((resolve, reject) => {
-    const req = path.join(srcDir, "requirements.txt");
-    onLine(`使用 Python: ${pyBin}`);
-    onLine(`安装依赖: ${req}`);
-    const p = spawn(pyBin, ["-m", "pip", "install", "-r", req, "--user"], {
-      cwd: srcDir,
-      env: process.env,
-    });
-    let stderrTail = "";
-    const onData = (b) => onLine(String(b).trim());
-    p.stdout.on("data", onData);
-    p.stderr.on("data", (b) => {
-      const s = String(b).trim();
-      stderrTail = (stderrTail + "\n" + s).split("\n").slice(-40).join("\n");
-      onLine(s);
-    });
-    p.on("error", reject);
-    p.on("close", (code) =>
-      code === 0 ? resolve() : reject(new Error(`pip 退出码 ${code}\n${stderrTail}`))
-    );
-  });
 }
 
 // ---------- 侧车进程 ----------
@@ -211,17 +180,35 @@ async function boot() {
   push(`应用目录: ${srcDir}`);
   push(`数据目录: ${dataDir}`);
 
-  const py = resolvePython();
-  if (!py) {
+  const pyBin = embeddedPython();
+  if (!pyBin) {
     dialog.showErrorBox(
-      "未找到 Python",
-      "本机没有找到可用的 Python 3（>=3.12）。\n\n" +
-        "请安装 Python 并加入 PATH，或在启动前设置环境变量 PYTHON_PATH 指向 python 可执行文件。\n" +
-        "下载地址：https://www.python.org/downloads/"
+      "安装包缺少内嵌 Python",
+      "本应用为全内嵌零依赖版本，必须自带 Python 运行时（resources/python）。\n\n" +
+        "当前安装包不完整，请重新下载完整安装包，或用 `npm run dist` 重新构建" +
+        "（构建流程会自动下载 python-build-standalone 并预装全部依赖）。"
     );
     return app.quit();
   }
-  push(`Python: ${py.bin} (${py.version})`);
+  const pyVer = pythonWorks(pyBin);
+  if (!pyVer) {
+    dialog.showErrorBox(
+      "内嵌 Python 无法运行",
+      `内嵌 Python 启动失败：\n${pyBin}\n\n` +
+        "常见原因是安装包平台/架构与本机不符，或安全软件拦截。请重新安装完整安装包。"
+    );
+    return app.quit();
+  }
+  push(`内嵌 Python: ${pyBin} (${pyVer})`);
+
+  if (!depsReady(pyBin)) {
+    dialog.showErrorBox(
+      "安装包不完整",
+      "内嵌 Python 缺少运行依赖（fastapi / uvicorn / httpx / pyyaml）。\n" +
+        "请使用完整安装包（构建时经 prepare-deps 预装依赖），或重新安装本应用。"
+    );
+    return app.quit();
+  }
 
   if (await portInUse(PROXY_PORT)) {
     dialog.showErrorBox(
@@ -232,27 +219,7 @@ async function boot() {
     return app.quit();
   }
 
-  if (!depsReady(py.bin)) {
-    if (py.embedded) {
-      // 内嵌 Python 理论上已带依赖；真缺了说明安装包异常，直接报错引导重装
-      dialog.showErrorBox(
-        "安装包不完整",
-        "内嵌 Python 缺少运行依赖（fastapi/uvicorn/httpx/pyyaml）。\n" +
-          "请使用完整安装包（构建时经 prepare-deps 预装依赖），或重新安装本应用。"
-      );
-      return app.quit();
-    }
-    push("首次运行：安装 Python 依赖（可能需要几十秒）…");
-    try {
-      await installDeps(py.bin, srcDir, push);
-      push("依赖安装完成");
-    } catch (e) {
-      dialog.showErrorBox("依赖安装失败", String(e.message || e));
-      return app.quit();
-    }
-  }
-
-  startBackend(py.bin, srcDir, dataDir, push);
+  startBackend(pyBin, srcDir, dataDir, push);
   try {
     await waitHealthy();
   } catch (e) {

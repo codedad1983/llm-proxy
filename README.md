@@ -49,9 +49,12 @@ python main.py
 
 `desktop/` 是 Electron 壳：双击启动即以**本地工作模式**拉起 Python 后端（`python main.py --local`），就绪后打开管理面板窗口，退出时回收后端进程。
 
-- **全内嵌零依赖**：构建时 `npm run dist` 自动下载 [python-build-standalone](https://github.com/astral-sh/python-build-standalone)（GitHub 直连 + npmmirror 镜像双源）并预装全部依赖到 `desktop/python/`，安装包自带 Python 与依赖，**目标机器无需安装任何东西，双击即用**
-- 无内嵌 Python 时回退：`PYTHON_PATH` 环境变量 → 系统 PATH（要求 Python ≥ 3.12，首启自动 pip install）
-- 首次运行自动 `pip install -r requirements.txt`（仅系统 Python 回退 路径需要）
+**全内嵌零依赖，是桌面版唯一的构建方式**：
+
+- 构建时 `npm run dist` 自动下载 [python-build-standalone](https://github.com/astral-sh/python-build-standalone)（GitHub 直连 + npmmirror 镜像双源，各重试 2 次）到 `desktop/python/`，再把 `requirements.txt` 的运行时依赖预装进该 Python 的 site-packages，随安装包一起分发
+- 运行时**只使用安装包内嵌的 Python**：不探测系统 Python、不借用 `PATH`、不执行 `pip install`，目标机器无需安装 Python 或任何依赖，双击即用
+- 内嵌 Python 缺失、无法运行或依赖不全时直接弹窗提示「安装包不完整，请重新安装」，**不做任何回退**
+- 构建脚本内置依赖校验（内嵌 Python 能 `import fastapi/uvicorn/httpx/yaml` 才产出安装包），产物必定自带全部依赖
 - 数据目录在系统用户数据目录（如 `%APPDATA%/llm-proxy-desktop/data`），与应用安装位置解耦
 - 端口占用、后端异常退出都有对话框提示；单实例锁防止重复启动
 
@@ -60,11 +63,12 @@ python main.py
 ```bash
 cd desktop
 npm install
-npm run dist        # 含内嵌 Python 下载与依赖预装；dist:win / dist:linux / dist:mac 指定平台
-npm run dist:system # 跳过内嵌，产物依赖目标机器系统 Python
+npm run dist        # 含内嵌 Python 下载 + 依赖预装；dist:win / dist:linux / dist:mac 指定平台
 ```
 
 推 `v*` 标签或手动触发 GitHub Actions（`.github/workflows/desktop-build.yml`）可在 CI 上产出 Windows NSIS 安装器、Linux AppImage/deb、macOS DMG。
+
+内嵌 Python 版本固定为 `cpython-3.12.16+20261124`，按构建平台自动选择（win / linux / mac 的 x64 与 arm64）。`desktop/python/` 已在 `.gitignore` 中排除，不入库，仅构建时生成；内嵌目录约 177MB，安装包体积相应变大属预期。
 
 ## 对外端点（虚拟 Key 认证：`Authorization: Bearer sk-proxy-...`）
 
