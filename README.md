@@ -88,7 +88,7 @@ channels:
 ## 测试
 
 ```bash
-python -m pytest tests/ -v          # 39 项端到端：负载/重试/熔断/会话粘性/协议转换/流式/负载探测/模型兜底/热加载/集群同步
+python -m pytest tests/ -v          # 41 项端到端：负载/重试/熔断/会话粘性/协议转换/流式/负载探测/模型兜底/热加载/集群同步
 python tools/mock_upstream.py 9099  # 起一个 mock 上游做手工联调（含 /load 探测端点）
 ```
 
@@ -115,7 +115,7 @@ WebUI 的外部依赖（Tailwind、Alpine.js）已内置在 `app/static/` 并由
 
 ### 集群同步（WebUI「集群同步」页）
 
-在每台实例的 `config.yaml` 里维护 `cluster.peers`，每项**只记 `addr: IP:PORT`**（如 `addr: 10.0.0.2:8000`，可带 `enabled` / `note`），并确保各实例设置了**相同**的 `CLUSTER_SYNC_TOKEN`。WebUI 页面新增实例时同样**只需填 `IP:PORT`**（粘贴完整 URL 也可，会自动归一）。旧配置里的 `name` + `base_url` 字段读取时会自动迁移成 `addr`。页面中：
+在每台实例的 `config.yaml` 里维护 `cluster.peers`，每项**只记 `addr: IP:PORT`**（如 `addr: 10.0.0.2:8000`，可带 `enabled` / `note`），并确保各实例设置了**相同**的 `CLUSTER_SYNC_TOKEN`。WebUI 页面新增实例时同样**只需填 `IP:PORT`**（粘贴完整 URL 也可，会自动归一）。页面中：
 
 - **拉取选中实例**：从对方 `GET /cluster/config` 取回完整配置，覆盖本机并立即生效（本机原配置备份为 `config.yaml.bak`）。
 - **推送选中实例 / 推送到全部启用实例**：把本机 `config.yaml` 原样推给对方 `PUT /cluster/config`。
