@@ -66,6 +66,13 @@ npm install
 npm run dist        # 含内嵌 Python 下载 + 依赖预装；dist:win / dist:linux / dist:mac 指定平台
 ```
 
+Windows 产物命名与安装行为：
+
+- 主程序：`llm-proxy-desktop.exe`
+- 安装包：`llm-proxy-desktop-setup-<version>.exe`
+- 安装向导为**引导式**（非一键）：会提示选择安装目标目录，默认 `%ProgramFiles%\LLM-Proxy-Desktop`（per-machine 安装，需管理员权限，自动 UAC 提权）
+- `.npmrc` 内置 npmmirror 镜像（electron / electron-builder 工具链），国内构建机无需科学上网
+
 推 `v*` 标签或手动触发 GitHub Actions（`.github/workflows/desktop-build.yml`）可在 CI 上产出 Windows NSIS 安装器、Linux AppImage/deb、macOS DMG。
 
 内嵌 Python 版本固定为 `cpython-3.12.16+20261124`，按构建平台自动选择（win / linux / mac 的 x64 与 arm64）。`desktop/python/` 已在 `.gitignore` 中排除，不入库，仅构建时生成；内嵌目录约 177MB，安装包体积相应变大属预期。

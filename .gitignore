@@ -26,4 +26,5 @@ Thumbs.db
 # Electron 桌面版
 node_modules/
 desktop/dist-electron/
+desktop/dist-*/
 desktop/python/

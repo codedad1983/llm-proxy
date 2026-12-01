@@ -30,8 +30,23 @@
       { "from": "../requirements.txt", "to": "app/requirements.txt" },
       { "from": "python", "to": "python", "filter": ["**/*"] }
     ],
-    "win": { "target": [{ "target": "nsis", "arch": ["x64"] }] },
-    "nsis": { "oneClick": true, "artifactName": "${productName}-Setup-${version}.${ext}" },
+    "win": {
+      "target": [{ "target": "nsis", "arch": ["x64"] }],
+      "executableName": "llm-proxy-desktop"
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": true,
+      "allowToChangeInstallationDirectory": true,
+      "allowElevation": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "LLM Proxy",
+      "uninstallDisplayName": "LLM Proxy",
+      "artifactName": "${name}-setup-${version}.${ext}",
+      "include": "build/installer.nsh",
+      "warningsAsErrors": false
+    },
     "linux": { "target": ["AppImage", "deb"], "category": "Development", "maintainer": "codedad1983 <codedad1983@gmail.com>" },
     "mac": { "target": ["dmg"], "category": "public.app-category.developer-tools" }
   }
