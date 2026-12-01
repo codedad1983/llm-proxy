@@ -8,6 +8,11 @@
 ## 快速开始
 
 ```bash
+# （可选）国内镜像源加速 pip 下载：Linux/macOS
+export PIP_INDEX_URL=https://mirrors.cloud.tencent.com/pypi/simple
+# Windows PowerShell
+$env:PIP_INDEX_URL = "https://mirrors.cloud.tencent.com/pypi/simple"
+
 python -m pip install -r requirements.txt   # Python >= 3.12
 python main.py
 ```
@@ -21,33 +26,24 @@ python main.py
 
 ## 环境变量
 
-| 变量                                                         | 默认                   | 说明                        |
-| ---------------------------------------------------------- | -------------------- | ------------------------- |
-| `PROXY_HOST` / `PROXY_PORT`                                | `0.0.0.0` / `8000`   | 数据面绑定                     |
-| `ADMIN_HOST` / `ADMIN_PORT`                                | `127.0.0.1` / `8500` | 管理面绑定                     |
-| `ADMIN_PASSWORD`                                           | 空                    | 管理口令；为空则仅靠本机绑定保护          |
-| `DATA_DIR`                                                 | `./data`             | 配置/会话/日志目录                |
-| `CONNECT_TIMEOUT` / `READ_TIMEOUT` / `STREAM_IDLE_TIMEOUT` | 10 / 120 / 180       | 全局超时（秒），渠道可覆盖             |
-| `MAX_RETRIES`                                              | 2                    | 首字节前额外重试次数                |
-| `BREAKER_FAIL_THRESHOLD` / `BREAKER_COOLDOWN`              | 3 / 30               | 熔断阈值 / 冷却秒数               |
-| `SESSION_TTL`                                              | 86400                | 会话粘性表 TTL（秒）              |
-| `LOAD_CHECK_TIMEOUT` / `LOAD_CHECK_TTL`                    | 5 / 10               | 负载探测默认超时 / 缓存秒数（渠道可覆盖）    |
-| `CLUSTER_SYNC_TOKEN`                                       | 空                    | 跨实例配置同步令牌；**留空则同步接口全部关闭** |
-| `LOCAL_MODE`                                               | 空                    | 置 `1` 启用本地工作模式（见下）        |
+所有环境变量统一使用 `LLM_PROXY_` 前缀：
 
-## 本地工作模式
-
-`python main.py --local`（或 `LOCAL_MODE=1`）启用，面向单机自用：
-
-- **跳过虚拟 Key 认证**：数据面 `/v1/*` 无需 `Authorization` 直接调用，WebUI 隐藏「Key 管理」页，Playground 无需选 Key
-- **跳过集群同步**：数据面不注册 `/cluster/config`（404），管理面集群接口返回 503，WebUI 隐藏「集群同步」页
-- **仅做渠道路由**：渠道 CRUD、负载探测、加权轮询、会话粘性、熔断、重试、日志全部保留
-- 安全上自动收紧：数据面默认绑 `127.0.0.1`，忽略 `ADMIN_PASSWORD` 与 `CLUSTER_SYNC_TOKEN`（回环绑定即安全）
-- 管理面板标题栏显示「本地模式」徽标
+| 变量                                                               | 默认                   | 说明                        |
+| ---------------------------------------------------------------- | -------------------- | ------------------------- |
+| `LLM_PROXY_HOST` / `LLM_PROXY_PORT`                              | `0.0.0.0` / `8000`   | 数据面绑定                     |
+| `LLM_PROXY_ADMIN_HOST` / `LLM_PROXY_ADMIN_PORT`                  | `127.0.0.1` / `8500` | 管理面绑定                     |
+| `LLM_PROXY_ADMIN_PASSWORD`                                       | 空                    | 管理口令；为空则仅靠本机绑定保护          |
+| `LLM_PROXY_DATA_DIR`                                             | `./data`             | 配置/会话/日志目录                |
+| `LLM_PROXY_CONNECT_TIMEOUT` / `LLM_PROXY_READ_TIMEOUT` / `LLM_PROXY_STREAM_IDLE_TIMEOUT` | 10 / 120 / 180 | 全局超时（秒），渠道可覆盖 |
+| `LLM_PROXY_MAX_RETRIES`                                          | 2                    | 首字节前额外重试次数                |
+| `LLM_PROXY_BREAKER_FAIL_THRESHOLD` / `LLM_PROXY_BREAKER_COOLDOWN` | 3 / 30              | 熔断阈值 / 冷却秒数               |
+| `LLM_PROXY_SESSION_TTL`                                          | 86400                | 会话粘性表 TTL（秒）              |
+| `LLM_PROXY_LOAD_CHECK_TIMEOUT` / `LLM_PROXY_LOAD_CHECK_TTL`      | 5 / 10               | 负载探测默认超时 / 缓存秒数（渠道可覆盖）    |
+| `LLM_PROXY_CLUSTER_SYNC_TOKEN`                                   | 空                    | 跨实例配置同步令牌；**留空则同步接口全部关闭** |
 
 ## 桌面版（Electron，Windows / Linux / macOS）
 
-`desktop/` 是 Electron 壳：双击启动即以**本地工作模式**拉起 Python 后端（`python main.py --local`），就绪后打开管理面板窗口，退出时回收后端进程。
+`desktop/` 是 Electron 壳：双击启动即拉起 Python 后端（数据面与管理面均绑 `127.0.0.1`），就绪后打开管理面板窗口，退出时回收后端进程。
 
 **全内嵌零依赖，是桌面版唯一的构建方式**：
 
@@ -58,10 +54,19 @@ python main.py
 - 数据目录在系统用户数据目录（如 `%APPDATA%/llm-proxy-desktop/data`），与应用安装位置解耦
 - 端口占用、后端异常退出都有对话框提示；单实例锁防止重复启动
 
-构建三平台安装包（产物在 `desktop/dist-electron/`）：
+构建三平台安装包（产物在 `desktop/dist-electron/`）。国内网络建议先设置镜像环境变量加速 npm / electron / electron-builder 二进制下载：
 
 ```bash
 cd desktop
+# （可选）国内镜像源加速：npm registry + electron / electron-builder 二进制
+export npm_config_registry=https://registry.npmmirror.com
+export npm_config_electron_mirror=https://npmmirror.com/mirrors/electron/
+export npm_config_electron_builder_binaries_mirror=https://npmmirror.com/mirrors/electron-builder-binaries/
+# Windows PowerShell
+$env:npm_config_registry = "https://registry.npmmirror.com"
+$env:npm_config_electron_mirror = "https://npmmirror.com/mirrors/electron/"
+$env:npm_config_electron_builder_binaries_mirror = "https://npmmirror.com/mirrors/electron-builder-binaries/"
+
 npm install
 npm run dist        # 含内嵌 Python 下载 + 依赖预装；dist:win / dist:linux / dist:mac 指定平台
 ```
@@ -71,7 +76,7 @@ Windows 产物命名与安装行为：
 - 主程序：`llm-proxy-desktop.exe`
 - 安装包：`llm-proxy-desktop-setup-<version>.exe`
 - 安装向导为**引导式**（非一键）：会提示选择安装目标目录，默认 `%ProgramFiles%\LLM-Proxy-Desktop`（per-machine 安装，需管理员权限，自动 UAC 提权）
-- `.npmrc` 内置 npmmirror 镜像（electron / electron-builder 工具链），国内构建机无需科学上网
+- 项目不提供 `.npmrc`，镜像源完全由上方环境变量控制；不设则走 npm / GitHub 官方源
 
 推 `v*` 标签或手动触发 GitHub Actions（`.github/workflows/desktop-build.yml`）可在 CI 上产出 Windows NSIS 安装器、Linux AppImage/deb、macOS DMG。
 
@@ -90,7 +95,7 @@ Windows 产物命名与安装行为：
 
 跨协议互转：Anthropic 请求可路由到 OpenAI/Gemini/Ollama 上游，反之亦然；无法映射的字段静默丢弃并在响应头 `X-Proxy-Dropped` 告警。
 
-### 跨实例配置同步接口（Bearer `CLUSTER_SYNC_TOKEN`，不走虚拟 Key）
+### 跨实例配置同步接口（Bearer `LLM_PROXY_CLUSTER_SYNC_TOKEN`，不走虚拟 Key）
 
 | 端点                     | 说明                                   |
 | ---------------------- | ------------------------------------ |
@@ -118,8 +123,8 @@ channels:
     load_check:
       url: /health?detail=1   # 相对 base_url 或 http(s):// 绝对地址
       regex: '"queue":\s*0'   # 响应体匹配此正则才放行
-      ttl: 10                 # 探测结果缓存秒数（默认 LOAD_CHECK_TTL）
-      timeout: 5              # 探测超时（默认 LOAD_CHECK_TIMEOUT）
+      ttl: 10                 # 探测结果缓存秒数（默认 LLM_PROXY_LOAD_CHECK_TTL）
+      timeout: 5              # 探测超时（默认 LLM_PROXY_LOAD_CHECK_TIMEOUT）
 ```
 
 - 会话粘性命中时**跳过探测**（保持期间零开销）
@@ -130,7 +135,7 @@ channels:
 ## 测试
 
 ```bash
-python -m pytest tests/ -v          # 45 项端到端：负载/重试/熔断/会话粘性/协议转换/流式/负载探测/模型兜底/热加载/集群同步/本地模式/Playground
+python -m pytest tests/ -v          # 46 项端到端：负载/重试/熔断/会话粘性/协议转换/流式/负载探测/模型兜底/热加载/集群同步/环境变量前缀/Playground
 python tools/mock_upstream.py 9099  # 起一个 mock 上游做手工联调（含 /load 探测端点）
 ```
 
@@ -159,10 +164,10 @@ WebUI 的外部依赖（Tailwind、Alpine.js）已内置在 `app/static/` 并由
 
 ### 集群同步（WebUI「集群同步」页）
 
-在每台实例的 `config.yaml` 里维护 `cluster.peers`，每项**只记 `addr: IP:PORT`**（如 `addr: 10.0.0.2:8000`，可带 `enabled` / `note`），并确保各实例设置了**相同**的 `CLUSTER_SYNC_TOKEN`。WebUI 页面新增实例时同样**只需填 `IP:PORT`**（粘贴完整 URL 也可，会自动归一）。页面中：
+在每台实例的 `config.yaml` 里维护 `cluster.peers`，每项**只记 `addr: IP:PORT`**（如 `addr: 10.0.0.2:8000`，可带 `enabled` / `note`），并确保各实例设置了**相同**的 `LLM_PROXY_CLUSTER_SYNC_TOKEN`。WebUI 页面新增实例时同样**只需填 `IP:PORT`**（粘贴完整 URL 也可，会自动归一）。页面中：
 
 - **拉取选中实例**：从对方 `GET /cluster/config` 取回完整配置，覆盖本机并立即生效（本机原配置备份为 `config.yaml.bak`）。
 - **推送选中实例 / 推送到全部启用实例**：把本机 `config.yaml` 原样推给对方 `PUT /cluster/config`。
 - 同步是**整份配置覆盖**，包括渠道、Key、`cluster.peers` 本身；执行前请确认方向，必要时用 `.bak` 回滚。
 
-管理面接口：`GET/POST /api/cluster/peers`、`PUT/DELETE /api/cluster/peers/{addr}`、`POST /api/cluster/pull`（`{"name":"IP:PORT"}`）、`POST /api/cluster/push`（`{"names":["IP:PORT",...]}`，留空表示全部启用实例）。集群接口同样受 `ADMIN_PASSWORD` 保护。
+管理面接口：`GET/POST /api/cluster/peers`、`PUT/DELETE /api/cluster/peers/{addr}`、`POST /api/cluster/pull`（`{"name":"IP:PORT"}`）、`POST /api/cluster/push`（`{"names":["IP:PORT",...]}`，留空表示全部启用实例）。集群接口同样受 `LLM_PROXY_ADMIN_PASSWORD` 保护。

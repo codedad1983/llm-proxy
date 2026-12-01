@@ -1,8 +1,8 @@
 {
   "name": "llm-proxy-desktop",
-  "productName": "LLM Proxy",
+  "productName": "LLM Proxy Desktop",
   "version": "0.1.0",
-  "description": "LLM Proxy 本地模式桌面版：双击启动，仅渠道路由（无虚拟 Key、无集群同步）",
+  "description": "LLM Proxy 桌面版",
   "main": "main.js",
   "author": "codedad1983",
   "license": "MIT",
@@ -21,7 +21,7 @@
   },
   "build": {
     "appId": "com.codedad.llmproxy",
-    "productName": "LLM Proxy",
+    "productName": "LLM Proxy Desktop",
     "directories": { "output": "dist-electron" },
     "files": ["main.js", "preload.js", "package.json"],
     "extraResources": [
@@ -41,8 +41,8 @@
       "allowElevation": true,
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true,
-      "shortcutName": "LLM Proxy",
-      "uninstallDisplayName": "LLM Proxy",
+      "shortcutName": "LLM Proxy Desktop",
+      "uninstallDisplayName": "LLM Proxy Desktop",
       "artifactName": "${name}-setup-${version}.${ext}",
       "include": "build/installer.nsh",
       "warningsAsErrors": false

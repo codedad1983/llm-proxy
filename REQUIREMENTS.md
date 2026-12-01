@@ -18,7 +18,7 @@
   - **服务端口**（默认 `8000`）：只承载代理 API（/v1/* 系列），供调用方接入，可绑定 `0.0.0.0` 暴露给局域网
   - **管理端口**（默认 `8500`）：只承载 WebUI 与管理 API（渠道 CRUD、Key 管理、日志、Playground），**默认只绑定 `127.0.0.1`**，仅本机可访问
   - 单进程内并行启动两个 uvicorn server（asyncio 共享同一份内存配置对象与文件写锁），不拆多进程
-  - 两端口均通过环境变量/启动参数可配置（`PROXY_PORT` / `PROXY_HOST` / `ADMIN_PORT` / `ADMIN_HOST`）
+  - 两端口均通过环境变量/启动参数可配置（`LLM_PROXY_PORT` / `LLM_PROXY_HOST` / `LLM_PROXY_ADMIN_PORT` / `LLM_PROXY_ADMIN_HOST`，全部环境变量统一 `LLM_PROXY_` 前缀）
   - 服务端口不暴露任何管理路由；管理端口不代理推理请求（Playground 除外，它调本机服务端口）
 
 ## 2. 协议矩阵
@@ -89,7 +89,7 @@ FastAPI 直接吐 HTML（Alpine.js / 原生 JS + Tailwind CDN），四个模块�
 ## 6.1 跨地集群配置同步
 
 - **数据面接口**：`GET /cluster/config` 拉取完整配置；`PUT /cluster/config` 推送完整配置并原子替换、立即热加载
-- **鉴权**：Bearer `CLUSTER_SYNC_TOKEN`（环境变量，不写入 config.yaml）；未配置则接口关闭，不与虚拟 Key 混用
+- **鉴权**：Bearer `LLM_PROXY_CLUSTER_SYNC_TOKEN`（环境变量，不写入 config.yaml）；未配置则接口关闭，不与虚拟 Key 混用
 - **实例清单**：`config.yaml` 的 `cluster.peers`（name / base_url / enabled / note），管理面提供 CRUD 与拉取/推送接口
 - **写入安全**：推送前把旧 config.yaml 备份为 config.yaml.bak；推送/拉取均为整份配置覆盖，需人工确认方向
 - **校验**：只接受结构合法的 YAML/JSON 配置对象，非法配置拒绝落盘，不破坏运行态内存配置

@@ -24,9 +24,8 @@
   <!-- 登录 -->
   <div x-show="!authed" class="w-11/12 sm:w-1/2 lg:w-1/3 mx-auto mt-24 p-6 bg-white rounded-xl shadow space-y-3">
     <h1 class="text-lg font-bold">LLM Proxy 管理面板</h1>
-    <p class="text-sm text-gray-500" x-show="localMode">本地工作模式，无需口令，直接进面板</p>
-    <p class="text-sm text-gray-500" x-show="!localMode">输入管理口令（环境变量 ADMIN_PASSWORD；未设置则直接点登录）</p>
-    <input type="password" x-show="!localMode" x-model="pwd" @keyup.enter="login()" placeholder="管理口令"
+    <p class="text-sm text-gray-500">输入管理口令（环境变量 LLM_PROXY_ADMIN_PASSWORD；未设置则直接点登录）</p>
+    <input type="password" x-model="pwd" @keyup.enter="login()" placeholder="管理口令"
            class="w-full border rounded px-3 py-2 text-sm">
     <button @click="login()" class="w-full bg-blue-600 text-white rounded py-2 text-sm">进入面板</button>
     <p class="text-red-500 text-sm" x-text="loginErr"></p>
@@ -36,10 +35,8 @@
   <div x-show="authed">
     <header class="bg-white border-b px-5 py-3 flex items-center gap-4">
       <span class="font-bold">LLM Proxy</span>
-      <span x-show="localMode" class="text-xs px-2 py-0.5 rounded bg-amber-100 text-amber-700"
-            title="本地工作模式：无虚拟 Key 认证、无集群同步，仅渠道路由">本地模式</span>
       <nav class="flex gap-1 text-sm">
-        <template x-for="t in visibleTabs()"><button @click="tab=t.id"
+        <template x-for="t in tabs"><button @click="tab=t.id"
           class="px-3 py-1 rounded" :class="tab===t.id?'bg-blue-100 text-blue-700':'hover:bg-gray-100'"
           x-text="t.label"></button></template>
       </nav>
@@ -146,7 +143,8 @@
             <button @click="testLoadCheck()" x-show="chForm.lcUrl && chForm.lcRegex && chForm.f.name"
                     class="text-xs border rounded px-2 py-1"
                     x-text="lcTest.running?'探测中…':'▶ 立即测试探测'"></button>
-            <p class="text-xs" x-show="lcTest.result" :class="lcTest.result.ok?'text-green-600':'text-red-500'"
+            <!-- :class 在 x-show 为假时仍会求值，故必须空值保护（lcTest.result 初始为 null） -->
+            <p class="text-xs" x-show="lcTest.result" :class="lcTest.result?.ok?'text-green-600':'text-red-500'"
                x-text="lcTest.result ? `[探测 ${lcTest.result.ms}ms] ${lcTest.result.ok?'✓ 匹配放行':'✗ 不通过: '+(lcTest.message||'')}` : ''"></p>
           </fieldset>
           <p class="text-xs text-red-500" x-text="chForm.err"></p>
@@ -260,7 +258,7 @@
         <h2 class="text-base font-bold">集群实例与配置同步</h2>
         <span class="text-xs px-2 py-1 rounded"
               :class="cluster.syncEnabled?'bg-green-100 text-green-700':'bg-red-100 text-red-600'"
-              x-text="cluster.syncEnabled?'同步已启用（CLUSTER_SYNC_TOKEN）':'同步未启用：请设置 CLUSTER_SYNC_TOKEN'"></span>
+              x-text="cluster.syncEnabled?'同步已启用（LLM_PROXY_CLUSTER_SYNC_TOKEN）':'同步未启用：请设置 LLM_PROXY_CLUSTER_SYNC_TOKEN'"></span>
         <button @click="loadCluster()" class="ml-auto text-sm text-gray-600 border rounded px-3 py-1.5 hover:bg-gray-50"
                 title="重新读取 cluster.peers">↻ 刷新</button>
         <button @click="pushAll()" :disabled="cluster.busy" class="text-sm border rounded px-3 py-1.5 hover:bg-gray-50"
@@ -321,7 +319,7 @@
           <option value="anthropic_messages">Anthropic /v1/messages</option>
           <option value="openai_responses">OpenAI /v1/responses</option>
         </select>
-        <select x-show="!localMode" x-model="pg.key" class="border rounded px-2 py-1.5">
+        <select x-model="pg.key" class="border rounded px-2 py-1.5">
           <template x-for="k in keys" :key="k.name"><option :value="k.name" x-text="'Key: '+k.name"></option></template>
         </select>
         <select x-model="pg.model" class="border rounded px-2 py-1.5 min-w-[12rem] flex-1 sm:flex-none sm:w-64" title="代理支持的模型（来自已启用渠道）">
@@ -343,21 +341,53 @@
       </div>
       <textarea x-model="pg.prompt" rows="5" class="w-full border rounded p-2 text-sm"
                 placeholder="输入一条 user 消息测试（多轮对话请从调用方 SDK 测试）"></textarea>
+      <div x-show="pg.error" class="text-sm text-red-600 font-medium border-l-4 border-red-500 bg-red-50 px-3 py-1.5 rounded-r">
+        请求返回错误，详见下方输出（已解析错误信息）
+      </div>
       <pre class="bg-white border rounded p-3 text-xs whitespace-pre-wrap max-h-[50vh] overflow-y-auto"
-           x-text="(pg.raw?pg.rawText:pg.output) || '(响应输出)'"></pre>
+           x-text="(pg.stream && pg.raw ? pg.rawText : pg.output) || '(响应输出)'"></pre>
     </main>
+
+    <!-- 全局弹层：必须放在各 <main x-show> 之外。
+         各页 <main> 未激活时是 display:none，其内部元素（含 position:fixed）不渲染，
+         因此确认框/轻提示这类跨页通用组件只能挂在根节点层级。
+         同时弃用原生 alert()/confirm()：原生弹窗在 async 回调中阻塞主线程，
+         关闭后 Chromium 事件循环易卡死（输入框点不动），Electron 桌面版更不支持。 -->
+    <div x-show="cf.show" x-cloak @click.self="answerConfirm(false)"
+         class="fixed inset-0 bg-black/30 flex items-center justify-center z-[60] p-4">
+      <div class="bg-white rounded-lg shadow-xl w-full max-w-md p-4">
+        <h3 class="text-base font-bold mb-2" x-text="cf.title"></h3>
+        <p class="text-sm text-gray-700 whitespace-pre-wrap break-all" x-text="cf.msg"></p>
+        <div class="flex justify-end gap-2 mt-4 text-sm">
+          <button class="border rounded px-3 py-1.5" @click="answerConfirm(false)">取消</button>
+          <button class="rounded px-3 py-1.5 text-white"
+                  :class="cf.danger?'bg-red-600 hover:bg-red-700':'bg-blue-600 hover:bg-blue-700'"
+                  @click="answerConfirm(true)" x-text="cf.okText"></button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 居中用 flex 布局，不用 left-1/2 + -translate-x-1/2。
+         后者靠 transform 定位，而 x-transition 会给元素加 transition-all，
+         Tailwind 的 --tw-translate-x 从 0 变 -50% 会被当作动画属性插值，
+         实测淡入完成后还会再滑 ~115ms（左边从 632px 移到 581px），出现「先出现、再左移」。
+         布局不参与 CSS transition，故无位移。pointer-events-none 避免提示条挡住顶部控件。 -->
+    <div x-show="ts.show" x-cloak x-transition.opacity
+         class="fixed top-4 inset-x-0 z-[70] flex justify-center pointer-events-none">
+      <div class="px-4 py-2 rounded shadow-lg text-sm max-w-[90vw] break-all"
+           :class="ts.type==='error'?'bg-red-600 text-white':ts.type==='ok'?'bg-green-600 text-white':'bg-gray-800 text-white'"
+           x-text="ts.msg"></div>
+    </div>
   </div>
 </div>
 
 <script>
 function app(){
   return {
-    authed:false, pwd:'', loginErr:'', tab:'channels', localMode:false,
+    authed:false, pwd:'', loginErr:'', tab:'channels',
     tabs:[{id:'channels',label:'渠道管理'},{id:'keys',label:'Key 管理'},
           {id:'logs',label:'调用日志'},{id:'play',label:'Playground'},
           {id:'cluster',label:'集群同步'}],
-    visibleTabs(){ return this.localMode
-      ? this.tabs.filter(t=>t.id!=='keys'&&t.id!=='cluster') : this.tabs; },
     channels:[], keys:[], createdKey:'', statusLine:'',
     testResults:{},
     chForm:{show:false, editing:false, err:'', modelsStr:'', readTimeout:'',
@@ -368,10 +398,28 @@ function app(){
     logs:[], logTotal:0, logOffset:0, logDates:[],
     logFilter:{date:'', channel:'', key:'', status:''},
     pg:{endpoint:'openai_chat', key:'', model:'', models:[], customModel:'',
-       stream:true, raw:false, prompt:'', output:'', rawText:'', running:false},
+       stream:true, raw:false, prompt:'', output:'', rawText:'', running:false, error:false},
     cluster:{peers:[], syncEnabled:false, result:'', busy:false,
              form:{show:false, editing:false, err:'', editingName:'',
                    f:{addr:'', note:'', enabled:true}}},
+    // 页内确认框状态（替代原生 confirm()）与轻提示（替代原生 alert()）
+    cf:{show:false, title:'确认操作', msg:'', okText:'确定', danger:false, _resolve:null},
+    ts:{show:false, msg:'', type:'info'},
+
+    askConfirm(msg, {title='确认操作', okText='确定', danger=false}={}){
+      this.cf = {show:true, title, msg, okText, danger, _resolve:null};
+      return new Promise(res => { this.cf._resolve = res; });
+    },
+    answerConfirm(ok){
+      const r = this.cf._resolve;
+      this.cf.show = false; this.cf._resolve = null;
+      if (r) r(ok);
+    },
+    toast(msg, type='info'){
+      this.ts = {show:true, msg, type};
+      clearTimeout(this._tsTimer);
+      this._tsTimer = setTimeout(() => { this.ts.show = false; }, 2500);
+    },
 
     hdrs(){ const h={'Content-Type':'application/json'}; if(this.pwd) h['X-Admin-Password']=this.pwd; return h; },
     async api(path, opts={}){
@@ -382,18 +430,13 @@ function app(){
     },
     async init(){
       const r=await fetch('/api/status',{headers:this.hdrs()});
-      if(r.ok){ const s=await r.json().catch(()=>({}));
-        this.localMode=!!s.local_mode; if(this.localMode) this.pwd='';
-        this.authed=true; await this.refreshAll(); }
+      if(r.ok){ this.authed=true; await this.refreshAll(); }
     },
     async login(){ this.loginErr=''; this.authed=true;
-      try{ const s=await (await this.api('/api/status')).json().catch(()=>({}));
-        this.localMode=!!s.local_mode;
-        await this.refreshAll(); }catch(e){} },
+      try{ await this.refreshAll(); }catch(e){} },
     async refreshAll(){
-      const jobs=[this.loadChannels(), this.loadModels(), this.loadStatus()];
-      if(!this.localMode) jobs.push(this.loadKeys(), this.loadCluster());
-      await Promise.all(jobs);
+      await Promise.all([this.loadChannels(), this.loadModels(), this.loadStatus(),
+                         this.loadKeys(), this.loadCluster()]);
     },
     async loadStatus(){
       try{ const s=await (await this.api('/api/status')).json();
@@ -495,7 +538,7 @@ function app(){
       this.loadChannels(); this.loadModels();
     },
     async deleteChannel(name){
-      if(!confirm(`确认删除渠道 ${name}？`)) return;
+      if(!await this.askConfirm(`确认删除渠道 ${name}？`, {title:'删除渠道', okText:'删除', danger:true})) return;
       await this.api(`/api/channels/${name}`,{method:'DELETE'});
       this.loadChannels(); this.loadModels();
     },
@@ -513,14 +556,14 @@ function app(){
       const r=await (await this.api('/api/keys',{method:'POST',
         body:JSON.stringify({name:this.newKeyName, note:this.newKeyNote})})).json();
       if(r.key){ this.createdKey=r.key; this.newKeyName=''; this.newKeyNote=''; this.loadKeys(); }
-      else alert(r.error||'生成失败');
+      else { this.toast(r.error||'生成失败','error'); this.newKeyName=''; this.newKeyNote=''; }
     },
     async toggleKey(k){
       await this.api(`/api/keys/${k.name}`,{method:'PUT', body:JSON.stringify({enabled:!k.enabled})});
       this.loadKeys();
     },
     async deleteKey(name){
-      if(!confirm(`确认删除 Key ${name}？`)) return;
+      if(!await this.askConfirm(`确认删除 Key ${name}？`, {title:'删除 Key', okText:'删除', danger:true})) return;
       await this.api(`/api/keys/${name}`,{method:'DELETE'}); this.loadKeys();
     },
     copyText(t){ navigator.clipboard && navigator.clipboard.writeText(t); },
@@ -533,7 +576,7 @@ function app(){
       this.logs=d.logs; this.logTotal=d.total; this.logDates=d.dates;
     },
     async clearLogs(){
-      if(!confirm('确认清空全部日志文件？')) return;
+      if(!await this.askConfirm('确认清空全部日志文件？', {title:'清空日志', okText:'清空', danger:true})) return;
       await this.api('/api/logs',{method:'DELETE'}); this.loadLogs(0);
     },
 
@@ -563,7 +606,7 @@ function app(){
       }catch(e){ this.cluster.form.err='保存失败: '+e; }
     },
     async deleteClusterPeer(name){
-      if(!confirm(`确认删除实例 ${name}？`)) return;
+      if(!await this.askConfirm(`确认删除实例 ${name}？`, {title:'删除实例', okText:'删除', danger:true})) return;
       const r=await this.api(`/api/cluster/peers/${encodeURIComponent(name)}`,{method:'DELETE'});
       if(!r.ok){ this.cluster.result=JSON.stringify(await r.json()); return; }
       await this.loadCluster();
@@ -600,7 +643,7 @@ function app(){
       if(!this.pg.model && ids.length) this.pg.model=ids[0];
     },
     async runPlayground(){
-      this.pg.running=true; this.pg.output=''; this.pg.rawText='';
+      this.pg.running=true; this.pg.output=''; this.pg.rawText=''; this.pg.error=false;
       const model=this.pg.model==='__custom__'?this.pg.customModel:this.pg.model;
       if(!model){ this.pg.output='错误: 请先选择或填写 model'; this.pg.running=false; return; }
       const body={endpoint:this.pg.endpoint, key:this.pg.key, model:model,
@@ -611,7 +654,15 @@ function app(){
         const r=await this.api('/api/playground',{method:'POST', body:JSON.stringify(body)});
         if(!this.pg.stream){
           const d=await r.json();
-          this.pg.output=`HTTP ${d.status}\n`+JSON.stringify(d.data,null,2);
+          const em=this.errMsg(d.data);
+          if(d.status===0 || d.status>=400 || em){
+            // 非流式出错：明确给出状态码 + 提取出的错误信息 + 原始 JSON，绝不静默
+            this.pg.error=true;
+            this.pg.output=`✗ HTTP ${d.status||'请求失败'}`
+              +(em?`　${em}`:'')+'\n\n'+JSON.stringify(d.data,null,2);
+          } else {
+            this.pg.output=`HTTP ${d.status}\n`+JSON.stringify(d.data,null,2);
+          }
         } else {
           // SSE：累积原始行，同时解析增量文本实时展示
           const reader=r.body.getReader(); const dec=new TextDecoder();
@@ -627,20 +678,31 @@ function app(){
               if(line.startsWith('data:')) this.pg.output+=this.sseDelta(line.slice(5).trim());
             }
           }
-          // 流结束：收尾解析最后一行；没有增量文本可显示时回退为原始输出
+          // 流结束：收尾解析最后一行；无增量文本也无错误时回退为原始输出
           if(buf.trim().startsWith('data:'))
             this.pg.output+=this.sseDelta(buf.trim().slice(5).trim());
-          if(!this.pg.output) this.pg.raw=true;
+          if(!this.pg.output && !this.pg.error) this.pg.raw=true;
         }
-      }catch(e){ this.pg.output='错误: '+e; }
+      }catch(e){ this.pg.output='错误: '+e; this.pg.error=true; }
       this.pg.running=false; this.loadLogs(0);
     },
-    // 从一行 SSE data 载荷提取增量文本（兼容 OpenAI chunk / Anthropic 事件 / 错误）
+    // 从响应对象中提取错误信息（覆盖 OpenAI/Anthropic/responses/代理自身各形状）
+    errMsg(o){
+      if(!o || typeof o!=='object') return null;
+      if(o.error) return o.error.message || (typeof o.error==='string'?o.error:JSON.stringify(o.error));
+      if(o.response && o.response.error)
+        return o.response.error.message || JSON.stringify(o.response.error);
+      if(o.response && o.response.status==='failed') return 'response failed';
+      return null;
+    },
+    // 从一行 SSE data 载荷提取增量文本（兼容 OpenAI chunk / Anthropic 事件 / responses / 错误）
     sseDelta(payload){
       if(!payload || payload==='[DONE]') return '';
       let o; try{ o=JSON.parse(payload); }catch(e){ return payload+'\n'; }
-      if(o.error) return '[错误] '+(o.error.message||JSON.stringify(o.error))+'\n';
+      const em=this.errMsg(o);
+      if(em){ this.pg.error=true; return '[错误] '+em+'\n'; }
       const d=o.delta;
+      if(typeof d==='string') return d;                      // responses output_text.delta
       if(d && typeof d==='object'){
         if(typeof d.text==='string') return d.text;          // Anthropic content_block_delta
         if(typeof d.content==='string') return d.content;    // OpenAI chunk delta

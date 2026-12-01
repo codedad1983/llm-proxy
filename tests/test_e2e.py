@@ -1066,7 +1066,7 @@ def test_cluster_sync_disabled_without_token(tmp_clean, monkeypatch):
             return await client.post("/api/cluster/pull", json={"name": "none"})
 
     r = asyncio.run(run())
-    assert r.status_code == 503 and "CLUSTER_SYNC_TOKEN" in r.json()["error"]
+    assert r.status_code == 503 and "LLM_PROXY_CLUSTER_SYNC_TOKEN" in r.json()["error"]
 
 
 def test_cluster_peer_url_and_validation():
@@ -1079,57 +1079,61 @@ def test_cluster_peer_url_and_validation():
     assert "peers" in validate_config({"cluster": {"peers": {}}})
 
 
-# ---------- 42. 本地工作模式 ----------
-def test_local_mode_skips_keys_and_cluster(tmp_clean):
-    """本地模式：数据面免虚拟 Key、不注册 /cluster/config；管理面免口令。"""
+# ---------- 42. 环境变量前缀 ----------
+def test_env_prefix_and_no_legacy_names(monkeypatch):
+    """全部环境变量必须带 LLM_PROXY_ 前缀；裸名（含旧 LOCAL_MODE）一律不再生效。"""
+    from app.config import load_settings
+
+    monkeypatch.delenv("LLM_PROXY_PORT", raising=False)
+    monkeypatch.delenv("LLM_PROXY_ADMIN_PORT", raising=False)
+    monkeypatch.delenv("LLM_PROXY_HOST", raising=False)
+    monkeypatch.setenv("LLM_PROXY_PORT", "9100")
+    monkeypatch.setenv("LLM_PROXY_ADMIN_PORT", "9600")
+    monkeypatch.setenv("LLM_PROXY_HOST", "10.0.0.1")
+    monkeypatch.setenv("LLM_PROXY_ADMIN_PASSWORD", "secret")
+    monkeypatch.setenv("LLM_PROXY_CLUSTER_SYNC_TOKEN", "tok")
+    s = load_settings()
+    assert s.proxy_port == 9100 and s.admin_port == 9600
+    assert s.proxy_host == "10.0.0.1"
+    assert s.admin_password == "secret" and s.cluster_sync_token == "tok"
+    assert not hasattr(s, "local_mode")
+
+    # 旧裸名不再被读取
+    for k in ("LLM_PROXY_PORT", "LLM_PROXY_ADMIN_PORT", "LLM_PROXY_HOST",
+              "LLM_PROXY_ADMIN_PASSWORD", "LLM_PROXY_CLUSTER_SYNC_TOKEN"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("PROXY_PORT", "9100")
+    monkeypatch.setenv("ADMIN_PASSWORD", "legacy")
+    monkeypatch.setenv("LOCAL_MODE", "1")
+    s2 = load_settings()
+    assert s2.proxy_port == 8000
+    assert s2.admin_password == ""
+
+
+def test_service_app_requires_key_always(tmp_clean):
+    """无虚拟 Key 概念已移除：数据面始终要求虚拟 Key，/cluster/config 始终注册。"""
     mock = MockUpstream()
     engine, store, sel = build_engine(tmp_clean, mock.handler)
     configured_store_add(store, [dict(CH_A)])
-    local = replace(make_settings(tmp_clean), local_mode=True,
-                    admin_password="", cluster_sync_token="")
+    settings = replace(make_settings(tmp_clean), cluster_sync_token="tok")
     body = {"model": "gpt-4o-mini",
             "messages": [{"role": "user", "content": "hi"}]}
 
     async def run():
         async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(
-                    app=create_service_app(engine, store, local)),
+                    app=create_service_app(engine, store, settings)),
                 base_url="http://data") as c:
             nokey = await c.post("/v1/chat/completions", json=body)
-            models = await c.get("/v1/models")
             sync_get = await c.get("/cluster/config")
-            sync_put = await c.put("/cluster/config", json={"channels": []})
-        async with httpx.AsyncClient(
-                transport=httpx.ASGITransport(
-                    app=create_admin_app(local, store, sel)),
-                base_url="http://admin") as c:
-            st = await c.get("/api/status")
-        return nokey, models, sync_get, sync_put, st
+            ok = await c.post("/v1/chat/completions", json=body,
+                              headers={"Authorization": "Bearer tok"})
+        return nokey, sync_get, ok
 
-    nokey, models, sync_get, sync_put, st = asyncio.run(run())
-    assert nokey.status_code == 200 and nokey.json()["id"] == "chatcmpl-1"
-    assert models.status_code == 200
-    assert sync_get.status_code == 404 and sync_put.status_code == 404
-    assert st.status_code == 200 and st.json()["local_mode"] is True
+    nokey, sync_get, ok = asyncio.run(run())
+    assert nokey.status_code == 401          # 免 Key 通道已移除
+    assert sync_get.status_code == 401       # 同步接口始终注册（令牌校验）
     asyncio.run(engine.close())
-
-
-def test_local_mode_env_defaults(monkeypatch):
-    """LOCAL_MODE=1：默认绑回环、忽略管理口令与同步令牌。"""
-    from app.config import load_settings
-
-    monkeypatch.setenv("LOCAL_MODE", "1")
-    monkeypatch.setenv("ADMIN_PASSWORD", "secret")
-    monkeypatch.setenv("CLUSTER_SYNC_TOKEN", "tok")
-    s = load_settings()
-    assert s.local_mode is True
-    assert s.proxy_host == "127.0.0.1"
-    assert s.admin_password == "" and s.cluster_sync_token == ""
-
-    monkeypatch.delenv("LOCAL_MODE")
-    s2 = load_settings()
-    assert s2.local_mode is False
-    assert s2.admin_password == "secret" and s2.cluster_sync_token == "tok"
 
 
 # ---------- 43. Playground 流式：SSE 透传（回归：client 在生成器消费前被关闭 → 0 字节） ----------
@@ -1204,3 +1208,59 @@ def test_playground_stream_upstream_4xx_as_sse_error(tmp_clean, monkeypatch):
     assert r.status_code == 200
     assert '"error"' in r.text and "HTTP 400" in r.text
     assert "[DONE]" in r.text  # 前端能收到终止帧，不会悬挂
+
+# ---------- 45. Playground 非流式：5xx JSON 错误 / 非 JSON / 不可达 都要带回可解析数据 ----------
+def test_playground_nonstream_errors_surfaced(tmp_clean, monkeypatch):
+    import app.admin_api as admin_api
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/chat/completions":
+            if "busy" in str(request.url):
+                return httpx.Response(200, json={"ok": True})
+        return httpx.Response(503, json={"error": {"message": "all_channels_busy",
+                                                   "code": "all_channels_busy"}})
+
+    def html_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(502, text="<html>502 Bad Gateway</html>")
+
+    settings = make_settings(tmp_clean)
+    store = Store(settings.data_dir)
+    asyncio.run(store.load())
+    selector = ChannelSelector(store, settings.breaker_fail_threshold,
+                               settings.breaker_cooldown)
+    admin = create_admin_app(settings, store, selector)
+
+    async def run():
+        async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=admin), base_url="http://admin",
+                headers={"X-Admin-Password": "test"}) as c:
+            body = {"endpoint": "openai_chat", "key": "", "model": "m",
+                    "stream": False, "messages": [{"role": "user", "content": "hi"}]}
+            monkeypatch.setattr(admin_api, "_new_http_client",
+                                lambda timeout: httpx.AsyncClient(
+                                    transport=httpx.MockTransport(handler)))
+            r503 = await c.post("/api/playground", json=body)
+            monkeypatch.setattr(admin_api, "_new_http_client",
+                                lambda timeout: httpx.AsyncClient(
+                                    transport=httpx.MockTransport(html_handler)))
+            rhtml = await c.post("/api/playground", json=body)
+
+            def raise_conn(timeout):
+                cli = httpx.AsyncClient(transport=httpx.MockTransport(
+                    lambda req: (_ for _ in ()).throw(
+                        httpx.ConnectError("connection refused"))))
+                return cli
+            monkeypatch.setattr(admin_api, "_new_http_client", raise_conn)
+            rdead = await c.post("/api/playground", json=body)
+            return r503.json(), rhtml.json(), rdead.json()
+
+    d503, dhtml, ddead = asyncio.run(run())
+    # 5xx 的 JSON 错误体必须原样带回（旧代码 status>=500 时丢弃 JSON 只留 raw）
+    assert d503["status"] == 503
+    assert d503["data"]["error"]["code"] == "all_channels_busy"
+    # 非 JSON 响应退回 raw 文本，不允许抛异常导致前端无任何反应
+    assert dhtml["status"] == 502
+    assert "502 Bad Gateway" in dhtml["data"]["raw"]
+    # 服务端口不可达：status=0 + 提示信息
+    assert ddead["status"] == 0
+    assert "不可达" in ddead["data"]["raw"]

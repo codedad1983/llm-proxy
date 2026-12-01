@@ -61,7 +61,7 @@ keys: []
 #    note: "开发自用"
 #    enabled: true
 
-# 跨地集群：其他 llm-proxy 实例，只记 IP:PORT（同步令牌由环境变量 CLUSTER_SYNC_TOKEN 设置，不写入本文件）
+# 跨地集群：其他 llm-proxy 实例，只记 IP:PORT（同步令牌由环境变量 LLM_PROXY_CLUSTER_SYNC_TOKEN 设置，不写入本文件）
 cluster:
   peers: []
 #  - addr: 10.0.0.2:8000

@@ -11,4 +11,4 @@
 !ifdef APP_FILENAME
   !undef APP_FILENAME
 !endif
-!define APP_FILENAME "LLM-Proxy-Desktop"
+!define APP_FILENAME "LLM Proxy Desktop"

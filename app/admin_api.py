@@ -1,6 +1,6 @@
 """管理端口（管理面）：WebUI + 管理 API（渠道 CRUD、Key 管理、日志、Playground）。
 
-访问保护：ADMIN_PASSWORD 环境变量；未设置则仅允许无口令访问（本机绑定）。
+访问保护：LLM_PROXY_ADMIN_PASSWORD 环境变量；未设置则仅允许无口令访问（本机绑定）。
 """
 from __future__ import annotations
 
@@ -325,8 +325,7 @@ def create_admin_app(settings: AppSettings, store: Store, selector: ChannelSelec
                               "cooldown_left": max(0, b.get("cooldown_until", 0) - now)}
         return {"breakers": breakers,
                 "channels": len(selector.all_channels()),
-                "sessions": len(store.sessions.get("sessions", {})),
-                "local_mode": bool(settings.local_mode)}
+                "sessions": len(store.sessions.get("sessions", {}))}
 
     # ---------- Playground：转发到本机服务端口 ----------
     @app.post("/api/playground")
@@ -352,9 +351,14 @@ def create_admin_app(settings: AppSettings, store: Store, selector: ChannelSelec
             async with _new_http_client(timeout) as client:
                 try:
                     resp = await client.post(url, json=body, headers=headers)
+                    # 无论 2xx/4xx/5xx 都尝试解析 JSON（503 全忙、401 认证失败等
+                    # 都是带 error 字段的 JSON）；解析不出来才退回原始文本。
+                    try:
+                        data = resp.json()
+                    except ValueError:
+                        data = {"raw": resp.text[:500]}
                     return JSONResponse({"stream": False, "status": resp.status_code,
-                                         "data": resp.json() if resp.status_code < 500
-                                         else {"raw": resp.text[:500]}})
+                                         "data": data})
                 except httpx.HTTPError as e:
                     return JSONResponse({"stream": False, "status": 0,
                                          "data": {"raw": f"proxy 服务端口不可达: {e}"}})
@@ -475,7 +479,7 @@ def create_admin_app(settings: AppSettings, store: Store, selector: ChannelSelec
 
     def sync_unavailable() -> JSONResponse | None:
         if not settings.cluster_sync_token:
-            return JSONResponse({"error": "本实例未启用同步：请设置环境变量 CLUSTER_SYNC_TOKEN"},
+            return JSONResponse({"error": "本实例未启用同步：请设置环境变量 LLM_PROXY_CLUSTER_SYNC_TOKEN"},
                                 status_code=503)
         return None
 

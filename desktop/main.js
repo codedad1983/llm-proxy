@@ -1,9 +1,9 @@
 /**
- * LLM Proxy 桌面版（本地工作模式）
+ * LLM Proxy 桌面版
  *
  * 职责：
  *  1. 使用安装包内嵌的 Python（resources/python，构建时由 python-build-standalone 提供）
- *  2. 以 `python main.py --local` 启动侧车进程（仅绑 127.0.0.1）
+ *  2. 以 `python main.py` 启动侧车进程（仅绑 127.0.0.1）
  *  3. 健康检查通过后打开管理面板窗口
  *  4. 窗口/应用退出时回收子进程，避免留下孤儿进程
  *
@@ -16,8 +16,8 @@ const path = require("path");
 const fs = require("fs");
 const http = require("http");
 
-const PROXY_PORT = Number(process.env.PROXY_PORT || 8000);
-const ADMIN_PORT = Number(process.env.ADMIN_PORT || 8500);
+const PROXY_PORT = Number(process.env.LLM_PROXY_PORT || 8000);
+const ADMIN_PORT = Number(process.env.LLM_PROXY_ADMIN_PORT || 8500);
 const ADMIN_URL = `http://127.0.0.1:${ADMIN_PORT}/`;
 
 let win = null;
@@ -97,16 +97,15 @@ function portInUse(port) {
 function startBackend(pyBin, srcDir, dataDir, onLine) {
   const env = {
     ...process.env,
-    LOCAL_MODE: "1",
-    DATA_DIR: dataDir,
-    PROXY_HOST: "127.0.0.1",
-    ADMIN_HOST: "127.0.0.1",
-    PROXY_PORT: String(PROXY_PORT),
-    ADMIN_PORT: String(ADMIN_PORT),
+    LLM_PROXY_DATA_DIR: dataDir,
+    LLM_PROXY_HOST: "127.0.0.1",
+    LLM_PROXY_ADMIN_HOST: "127.0.0.1",
+    LLM_PROXY_PORT: String(PROXY_PORT),
+    LLM_PROXY_ADMIN_PORT: String(ADMIN_PORT),
     PYTHONUNBUFFERED: "1",
     PYTHONIOENCODING: "utf-8",
   };
-  pyProc = spawn(pyBin, ["main.py", "--local"], { cwd: srcDir, env });
+  pyProc = spawn(pyBin, ["main.py"], { cwd: srcDir, env });
   pyProc.stdout.on("data", (b) => onLine(String(b).trim()));
   pyProc.stderr.on("data", (b) => onLine(String(b).trim()));
   pyProc.on("exit", (code, sig) => {
@@ -156,7 +155,7 @@ function splash(linesRef) {
   const html = `<!doctype html><meta charset="utf-8">
   <style>body{font:13px/1.6 ui-monospace,Consolas,monospace;background:#0f172a;color:#e2e8f0;padding:20px;margin:0}
   h2{color:#38bdf8;font-size:15px} .box{white-space:pre-wrap;word-break:break-all}</style>
-  <h2>LLM Proxy 本地模式 · 正在启动</h2>
+  <h2>LLM Proxy · 正在启动</h2>
   <div class="box">${linesRef.join("\n")}</div>`;
   return "data:text/html;charset=utf-8," + encodeURIComponent(html);
 }
@@ -214,7 +213,7 @@ async function boot() {
     dialog.showErrorBox(
       "端口被占用",
       `数据面端口 ${PROXY_PORT} 已有服务在监听，请先停止另一个 LLM Proxy 实例，` +
-        `或设置 PROXY_PORT 环境变量后重启。`
+        `或设置 LLM_PROXY_PORT 环境变量后重启。`
     );
     return app.quit();
   }
@@ -278,7 +277,7 @@ if (!gotLock) {
     win = new BrowserWindow({
       width: 1240, height: 840, minWidth: 820, minHeight: 520,
       autoHideMenuBar: true,
-      title: "LLM Proxy（本地模式）", show: true,
+      title: "LLM Proxy", show: true,
       webPreferences: {
         preload: path.join(__dirname, "preload.js"),
         contextIsolation: true,

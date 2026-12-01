@@ -40,7 +40,7 @@ def normalize_addr(raw: str) -> str:
 def check_sync_token(token: str, authz: str = "", x_token: str = "") -> tuple[bool, int, str]:
     """校验同步令牌。返回 (通过, HTTP 状态码, 错误码)。
 
-    本地未配置 CLUSTER_SYNC_TOKEN 时一律拒绝，避免误把同步接口暴露出去。
+    本地未配置 LLM_PROXY_CLUSTER_SYNC_TOKEN 时一律拒绝，避免误把同步接口暴露出去。
     """
     if not token:
         return False, 403, "sync_disabled"
