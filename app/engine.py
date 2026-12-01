@@ -28,7 +28,7 @@ from .config import AppSettings
 from .endpoints import ENDPOINTS
 from .ir import Dropped, dumps
 from .loadcheck import LoadChecker
-from .selector import ChannelSelector
+from .selector import ChannelSelector, concrete_model
 from .store import Store
 from .transform.anthropic import UpstreamStreamError
 
@@ -286,15 +286,15 @@ class ProxyEngine:
         rl = RequestLog(rid=rid, ts=ts, key=key_name, endpoint=endpoint_name,
                         model=model, stream=stream)
 
-        if not model:
-            return self._finish(rl, dropped, JSONResponse(
-                {"error": {"message": "model is required",
-                           "type": "invalid_request_error"}}, status_code=400))
-
-        candidates = self.selector.candidates(model)
+        # 未指定模型 / 模型不在任何已启用渠道的声明列表中 → 候选回退为全部渠道，
+        # 继续按负载探测 + 加权轮询挑选；发给上游的 model 用渠道声明的精确模型名。
+        candidates = self.selector.candidates(model) if model else []
+        fallback = not candidates
+        if fallback:
+            candidates = self.selector.all_channels()
         if not candidates:
             return self._finish(rl, dropped, JSONResponse(
-                {"error": {"message": f"no enabled channel supports model '{model}'",
+                {"error": {"message": "no enabled channel available",
                            "type": "proxy_error", "code": "no_channel"}}, status_code=404))
 
         # 会话粘性：查找键 = 上一轮链哈希；绑定键 = 本轮完整链哈希
@@ -326,16 +326,22 @@ class ProxyEngine:
             protocol = ch.get("protocol", "openai")
             adapter = get_adapter(protocol)
             passthrough = endpoint.fast_path_protocol == protocol
+            upstream_model = concrete_model(ch, model) if fallback else model
             a_start = time.time()
             try:
                 if passthrough:
-                    spec = adapter.passthrough_chat_request(body, ch)
+                    req_body = dict(body)
+                    if upstream_model:
+                        req_body["model"] = upstream_model
+                    spec = adapter.passthrough_chat_request(req_body, ch)
                 else:
-                    spec = adapter.chat_request(ir, ch)
+                    req_ir = dict(ir)
+                    req_ir["model"] = upstream_model
+                    spec = adapter.chat_request(req_ir, ch)
 
                 if stream:
                     return await self._start_stream(ch, adapter, endpoint, spec,
-                                                    model, dropped, passthrough,
+                                                    upstream_model, dropped, passthrough,
                                                     rl, t0)
                 data = await self._request_json(ch, spec)
                 ir_resp = data if passthrough else adapter.parse_chat_response(data)
@@ -527,7 +533,10 @@ class ProxyEngine:
         dropped = Dropped()
         rl = RequestLog(rid=rid, ts=ts, key=key_name, endpoint="embeddings",
                         model=model, stream=False)
-        candidates = self.selector.candidates(model)
+        candidates = self.selector.candidates(model) if model else []
+        fallback = not candidates
+        if fallback:
+            candidates = self.selector.all_channels()
         tried: set[str] = set()
         last_err = ""
         attempts_used = 0
@@ -538,9 +547,13 @@ class ProxyEngine:
             tried.add(ch["name"])
             attempts_used += 1
             adapter = get_adapter(ch.get("protocol", "openai"))
+            upstream_model = concrete_model(ch, model) if fallback else model
             a_start = time.time()
             try:
-                spec = adapter.embed_request(body, ch)
+                req_body = dict(body)
+                if upstream_model:
+                    req_body["model"] = upstream_model
+                spec = adapter.embed_request(req_body, ch)
                 data = await self._request_json(ch, spec)
                 out = adapter.parse_embed_response(data)
                 rl.attempts.append(Attempt(ch["name"], int((time.time() - a_start) * 1000), "ok"))

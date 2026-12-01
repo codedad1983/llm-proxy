@@ -42,6 +42,8 @@ class AppSettings:
     load_check_ttl: float
     # 会话粘性表 TTL（秒）
     session_ttl: float
+    # 跨实例配置同步令牌（数据面 /cluster/config 的 Bearer Token；空=禁用）
+    cluster_sync_token: str = ""
 
 
 def load_settings() -> AppSettings:
@@ -61,4 +63,5 @@ def load_settings() -> AppSettings:
         load_check_timeout=float(_env("LOAD_CHECK_TIMEOUT", "5")),
         load_check_ttl=float(_env("LOAD_CHECK_TTL", "10")),
         session_ttl=float(_env("SESSION_TTL", "86400")),
+        cluster_sync_token=_env("CLUSTER_SYNC_TOKEN", ""),
     )

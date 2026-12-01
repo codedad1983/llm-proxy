@@ -24,6 +24,18 @@ def channel_supports(ch: dict, model: str) -> bool:
     return any(model_matches(pat, model) for pat in ch.get("models", []))
 
 
+def concrete_model(ch: dict, requested: str = "") -> str:
+    """渠道可实际发给上游的模型名。
+
+    优先取渠道声明中的精确模型名（通配符不能当模型名发）；
+    没有精确声明时退回请求里的模型名，让上游自行判断。
+    """
+    for pat in ch.get("models", []):
+        if "*" not in pat and "?" not in pat:
+            return pat
+    return requested
+
+
 @dataclass
 class Breaker:
     fails: int = 0

@@ -37,7 +37,7 @@ async def run() -> None:
                                settings.breaker_cooldown)
     engine = ProxyEngine(settings, store, selector)
 
-    service_app = create_service_app(engine, store)
+    service_app = create_service_app(engine, store, settings)
     admin_app = create_admin_app(settings, store, selector)
 
     service_cfg = uvicorn.Config(service_app, host=settings.proxy_host,
@@ -55,6 +55,8 @@ async def run() -> None:
              else "")
     if not store.config.get("keys"):
         log.info("提示: 尚无虚拟 Key，请在 WebUI 的「Key 管理」中生成后再接入调用方")
+    if settings.cluster_sync_token:
+        log.info("跨实例配置同步: 已启用，数据面 GET/PUT /cluster/config（Bearer CLUSTER_SYNC_TOKEN）")
 
     try:
         await asyncio.gather(service_srv.serve(), admin_srv.serve())

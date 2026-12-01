@@ -251,6 +251,64 @@
       </div>
     </main>
 
+    <!-- ============ 集群同步 ============ -->
+    <main x-show="tab==='cluster'" class="p-4 sm:p-5 w-full space-y-3">
+      <div class="flex items-center flex-wrap gap-2">
+        <h2 class="text-base font-bold">集群实例与配置同步</h2>
+        <span class="text-xs px-2 py-1 rounded"
+              :class="cluster.syncEnabled?'bg-green-100 text-green-700':'bg-red-100 text-red-600'"
+              x-text="cluster.syncEnabled?'同步已启用（CLUSTER_SYNC_TOKEN）':'同步未启用：请设置 CLUSTER_SYNC_TOKEN'"></span>
+        <button @click="loadCluster()" class="ml-auto text-sm text-gray-600 border rounded px-3 py-1.5 hover:bg-gray-50"
+                title="重新读取 cluster.peers">↻ 刷新</button>
+        <button @click="pushAll()" :disabled="cluster.busy" class="text-sm border rounded px-3 py-1.5 hover:bg-gray-50"
+                x-text="cluster.busy?'同步中…':'推送到全部启用实例'"></button>
+        <button @click="openClusterForm()" class="bg-blue-600 text-white text-sm px-3 py-1.5 rounded">+ 新增实例</button>
+      </div>
+      <p class="text-xs text-gray-500">拉取 = 把选中实例的配置覆盖到本机；推送 = 把本机 config.yaml 覆盖到选中实例。替换前目标机会自动备份 config.yaml.bak。</p>
+      <table class="bg-white rounded overflow-hidden w-full table-fixed">
+        <colgroup><col style="width:26%"><col style="width:26%"><col style="width:10%"><col style="width:38%"></colgroup>
+        <thead><tr class="bg-gray-50"><th>实例地址</th><th>备注</th><th>状态</th><th>操作</th></tr></thead>
+        <tbody>
+        <template x-for="p in cluster.peers" :key="p.addr">
+          <tr>
+            <td class="truncate" :title="p.addr" x-text="p.addr"></td>
+            <td class="truncate" :title="p.note" x-text="p.note"></td>
+            <td>
+              <span x-show="p.enabled" class="text-xs text-green-600">启用</span>
+              <span x-show="!p.enabled" class="text-xs text-gray-400">停用</span>
+            </td>
+            <td class="whitespace-nowrap space-x-2">
+              <button class="text-xs text-blue-600" @click="pullPeer(p.addr)" :disabled="cluster.busy">拉取</button>
+              <button class="text-xs text-blue-600" @click="pushPeer(p.addr)" :disabled="cluster.busy">推送</button>
+              <button class="text-xs text-gray-600" @click="openClusterForm(p)">编辑</button>
+              <button class="text-xs text-red-500" @click="deleteClusterPeer(p.addr)">删除</button>
+            </td>
+          </tr>
+        </template>
+        <tr x-show="!cluster.peers.length"><td colspan="4" class="text-center text-gray-400 py-4">暂无实例，点「+ 新增实例」添加</td></tr>
+        </tbody>
+      </table>
+      <pre class="bg-white border rounded p-3 text-xs whitespace-pre-wrap max-h-[30vh] overflow-y-auto"
+           x-text="cluster.result || '(同步结果)'"></pre>
+
+      <!-- 实例表单 -->
+      <div x-show="cluster.form.show" class="fixed inset-0 bg-black/30 flex items-center justify-center z-50" x-cloak>
+        <div class="bg-white rounded-xl p-4 sm:p-5 w-[min(94vw,560px)] max-h-[90vh] overflow-y-auto space-y-3">
+          <h3 class="font-bold" x-text="cluster.form.editing?'编辑实例':'新增实例'"></h3>
+          <label class="block text-sm">实例地址（IP:PORT）
+            <input x-model="cluster.form.f.addr" class="w-full border rounded px-2 py-1.5" placeholder="10.0.0.2:8000"></label>
+          <label class="block text-sm">备注（可选）
+            <input x-model="cluster.form.f.note" class="w-full border rounded px-2 py-1.5" placeholder="异地实例"></label>
+          <label class="flex items-center gap-1 text-sm"><input type="checkbox" x-model="cluster.form.f.enabled"> 启用</label>
+          <p class="text-xs text-red-500" x-text="cluster.form.err"></p>
+          <div class="flex gap-2 justify-end">
+            <button @click="cluster.form.show=false" class="px-3 py-1.5 text-sm rounded border">取消</button>
+            <button @click="saveClusterPeer()" class="px-3 py-1.5 text-sm rounded bg-blue-600 text-white">保存</button>
+          </div>
+        </div>
+      </div>
+    </main>
+
     <!-- ============ Playground ============ -->
     <main x-show="tab==='play'" class="p-4 sm:p-5 w-full space-y-3">
       <h2 class="text-base font-bold">在线调试 Playground（经本机服务端口走真实链路）</h2>
@@ -291,7 +349,8 @@ function app(){
   return {
     authed:false, pwd:'', loginErr:'', tab:'channels',
     tabs:[{id:'channels',label:'渠道管理'},{id:'keys',label:'Key 管理'},
-          {id:'logs',label:'调用日志'},{id:'play',label:'Playground'}],
+          {id:'logs',label:'调用日志'},{id:'play',label:'Playground'},
+          {id:'cluster',label:'集群同步'}],
     channels:[], keys:[], createdKey:'', statusLine:'',
     testResults:{},
     chForm:{show:false, editing:false, err:'', modelsStr:'', readTimeout:'',
@@ -302,6 +361,9 @@ function app(){
     logs:[], logTotal:0, logOffset:0, logDates:[],
     logFilter:{date:'', channel:'', key:'', status:''},
     pg:{endpoint:'openai_chat', key:'', model:'', models:[], customModel:'', stream:true, prompt:'', output:'', running:false},
+    cluster:{peers:[], syncEnabled:false, result:'', busy:false,
+             form:{show:false, editing:false, err:'', editingName:'',
+                   f:{addr:'', note:'', enabled:true}}},
 
     hdrs(){ const h={'Content-Type':'application/json'}; if(this.pwd) h['X-Admin-Password']=this.pwd; return h; },
     async api(path, opts={}){
@@ -316,7 +378,7 @@ function app(){
     },
     async login(){ this.loginErr=''; this.authed=true;
       try{ await this.refreshAll(); }catch(e){} },
-    async refreshAll(){ await Promise.all([this.loadChannels(), this.loadKeys(), this.loadModels(), this.loadStatus()]); },
+    async refreshAll(){ await Promise.all([this.loadChannels(), this.loadKeys(), this.loadModels(), this.loadStatus(), this.loadCluster()]); },
     async loadStatus(){
       try{ const s=await (await this.api('/api/status')).json();
         this.statusLine=`渠道 ${s.channels} · 会话 ${s.sessions}`;
@@ -457,6 +519,60 @@ function app(){
     async clearLogs(){
       if(!confirm('确认清空全部日志文件？')) return;
       await this.api('/api/logs',{method:'DELETE'}); this.loadLogs(0);
+    },
+
+    // ---- 集群同步 ----
+    async loadCluster(){
+      try{ const d=await (await this.api('/api/cluster/peers')).json();
+        this.cluster.peers=d.peers||[]; this.cluster.syncEnabled=!!d.syncEnabled;
+      }catch(e){}
+    },
+    openClusterForm(p){
+      this.cluster.form.err=''; this.cluster.form.editing=!!p;
+      this.cluster.form.editingName=p?(p.addr||''):'';
+      this.cluster.form.f=p?{addr:p.addr||'', note:p.note||'', enabled:!!p.enabled}
+                           :{addr:'', note:'', enabled:true};
+      this.cluster.form.show=true;
+    },
+    async saveClusterPeer(){
+      const f=this.cluster.form.f;
+      if(!f.addr.trim()){ this.cluster.form.err='请填写实例地址（IP:PORT）'; return; }
+      const editing=this.cluster.form.editing;
+      const path=editing?`/api/cluster/peers/${encodeURIComponent(this.cluster.form.editingName)}`:'/api/cluster/peers';
+      try{
+        const r=await this.api(path,{method:editing?'PUT':'POST', body:JSON.stringify(f)});
+        const d=await r.json();
+        if(!r.ok){ this.cluster.form.err=d.error||'保存失败'; return; }
+        this.cluster.form.show=false; await this.loadCluster();
+      }catch(e){ this.cluster.form.err='保存失败: '+e; }
+    },
+    async deleteClusterPeer(name){
+      if(!confirm(`确认删除实例 ${name}？`)) return;
+      const r=await this.api(`/api/cluster/peers/${encodeURIComponent(name)}`,{method:'DELETE'});
+      if(!r.ok){ this.cluster.result=JSON.stringify(await r.json()); return; }
+      await this.loadCluster();
+    },
+    async pullPeer(name){
+      this.cluster.busy=true; this.cluster.result=`正在从 ${name} 拉取配置…`;
+      try{
+        const d=await (await this.api('/api/cluster/pull',
+          {method:'POST', body:JSON.stringify({name})})).json();
+        this.cluster.result=(d.ok?'✓ ':'✗ ')+(d.message||'')+' '+JSON.stringify(d);
+        await Promise.all([this.loadChannels(), this.loadKeys(), this.loadModels(), this.loadCluster()]);
+      }catch(e){ this.cluster.result='拉取失败: '+e; }
+      this.cluster.busy=false;
+    },
+    async pushPeer(name){ await this.pushTo([name]); },
+    async pushAll(){ await this.pushTo([]); },
+    async pushTo(names){
+      this.cluster.busy=true; this.cluster.result='正在推送本机配置…';
+      try{
+        const d=await (await this.api('/api/cluster/push',
+          {method:'POST', body:JSON.stringify({names})})).json();
+        const lines=(d.results||[]).map(x=>`${x.ok?'✓':'✗'} ${x.name}: ${x.message}`);
+        this.cluster.result=(lines.length?lines.join('\n'):(d.message||''))+'\n'+JSON.stringify(d);
+      }catch(e){ this.cluster.result='推送失败: '+e; }
+      this.cluster.busy=false;
     },
 
     // ---- Playground ----

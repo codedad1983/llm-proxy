@@ -32,6 +32,7 @@ python main.py
 | `BREAKER_FAIL_THRESHOLD` / `BREAKER_COOLDOWN` | 3 / 30 | 熔断阈值 / 冷却秒数 |
 | `SESSION_TTL` | 86400 | 会话粘性表 TTL（秒） |
 | `LOAD_CHECK_TIMEOUT` / `LOAD_CHECK_TTL` | 5 / 10 | 负载探测默认超时 / 缓存秒数（渠道可覆盖） |
+| `CLUSTER_SYNC_TOKEN` | 空 | 跨实例配置同步令牌；**留空则同步接口全部关闭** |
 
 ## 对外端点（虚拟 Key 认证：`Authorization: Bearer sk-proxy-...`）
 
@@ -46,10 +47,21 @@ python main.py
 
 跨协议互转：Anthropic 请求可路由到 OpenAI/Gemini/Ollama 上游，反之亦然；无法映射的字段静默丢弃并在响应头 `X-Proxy-Dropped` 告警。
 
+### 跨实例配置同步接口（Bearer `CLUSTER_SYNC_TOKEN`，不走虚拟 Key）
+
+| 端点 | 说明 |
+|---|---|
+| `GET  /cluster/config` | 拉取本机完整 config.yaml 内容 |
+| `PUT /cluster/config` | 用请求体中的完整配置替换本机 config.yaml，原子落盘后立即生效 |
+
+令牌未设置时两个接口一律返回 403；令牌错误返回 401。推送前目标机会把旧文件备份为 `config.yaml.bak`，可人工回滚。
+
 ## 上游协议
 
 渠道 `protocol` 支持：`openai`（OpenAI/DeepSeek/Qwen/vLLM…）、`anthropic`、`gemini`、`ollama`。
 渠道 `models` 支持通配符（如 `claude-*`），请求按 `model` 名筛候选渠道。
+请求**未带 `model`**、或 `model` 不在任何已启用渠道的声明列表中时，候选集回退为**全部已启用渠道**，继续按负载探测与权重轮询挑选；发给上游的 `model` 会自动换成被选中渠道声明的精确模型名（只有通配符声明时沿用请求值）。
+
 
 ## 负载探测路由（可选，按渠道配置）
 
@@ -76,7 +88,7 @@ channels:
 ## 测试
 
 ```bash
-python -m pytest tests/ -v          # 21 项端到端：负载/重试/熔断/会话粘性/协议转换/流式/负载探测/模型列表拉取
+python -m pytest tests/ -v          # 39 项端到端：负载/重试/熔断/会话粘性/协议转换/流式/负载探测/模型兜底/热加载/集群同步
 python tools/mock_upstream.py 9099  # 起一个 mock 上游做手工联调（含 /load 探测端点）
 ```
 
@@ -84,7 +96,8 @@ python tools/mock_upstream.py 9099  # 起一个 mock 上游做手工联调（含
 
 ```
 data/
-  config.yaml        渠道 / 虚拟 Key / 全局默认（WebUI 写回，原子替换；手工编辑自动热加载，无需重启）
+  config.yaml        渠道 / 虚拟 Key / 全局默认 / 集群实例列表（WebUI 写回，原子替换；手工编辑自动热加载，无需重启）
+  config.yaml.bak    同步覆盖前的配置备份（可人工回滚）
   sessions.yaml      链式哈希会话粘性表（带 TTL）
   state.yaml         轮询指针 / 熔断状态
   logs/YYYY-MM-DD.jsonl  调用日志（追加写，可 tail/grep）
@@ -97,3 +110,13 @@ data/
 Playground 的模型下拉来自所有已启用渠道声明的精确模型名（`GET /api/models`，改动渠道后自动刷新，也可点模型框旁的 ↻）。通配符模型名（如 `claude-*`）不会出现在下拉中，可选「✎ 自定义」手工输入。
 
 WebUI 布局横向自适应窗口宽度：各页面铺满视口，表格用百分比列宽随窗口缩放，弹窗按视口比例伸缩。
+
+### 集群同步（WebUI「集群同步」页）
+
+在每台实例的 `config.yaml` 里维护 `cluster.peers`，每项**只记 `addr: IP:PORT`**（如 `addr: 10.0.0.2:8000`，可带 `enabled` / `note`），并确保各实例设置了**相同**的 `CLUSTER_SYNC_TOKEN`。WebUI 页面新增实例时同样**只需填 `IP:PORT`**（粘贴完整 URL 也可，会自动归一）。旧配置里的 `name` + `base_url` 字段读取时会自动迁移成 `addr`。页面中：
+
+- **拉取选中实例**：从对方 `GET /cluster/config` 取回完整配置，覆盖本机并立即生效（本机原配置备份为 `config.yaml.bak`）。
+- **推送选中实例 / 推送到全部启用实例**：把本机 `config.yaml` 原样推给对方 `PUT /cluster/config`。
+- 同步是**整份配置覆盖**，包括渠道、Key、`cluster.peers` 本身；执行前请确认方向，必要时用 `.bak` 回滚。
+
+管理面接口：`GET/POST /api/cluster/peers`、`PUT/DELETE /api/cluster/peers/{addr}`、`POST /api/cluster/pull`（`{"name":"IP:PORT"}`）、`POST /api/cluster/push`（`{"names":["IP:PORT",...]}`，留空表示全部启用实例）。集群接口同样受 `ADMIN_PASSWORD` 保护。

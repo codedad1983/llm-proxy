@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import httpx
@@ -16,6 +17,7 @@ from app.config import AppSettings
 from app.engine import ProxyEngine
 from app.ir import Dropped
 from app.selector import ChannelSelector
+from app.service_api import create_service_app
 from app.store import Store
 
 
@@ -356,8 +358,8 @@ def test_stream_retry_before_first_byte(tmp_clean):
     asyncio.run(engine.close())
 
 
-# ---------- 10. 无匹配渠道 → 404 ----------
-def test_no_channel_404(tmp_clean):
+# ---------- 10. 未知/缺失模型 → 按负载与权重回退任意渠道 ----------
+def test_unknown_model_falls_back_to_any_channel(tmp_clean):
     mock = MockUpstream()
     engine, store, sel = build_engine(tmp_clean, mock.handler)
 
@@ -366,11 +368,67 @@ def test_no_channel_404(tmp_clean):
         r = await engine.proxy_chat("openai_chat", {
             "model": "nonexistent-model",
             "messages": [{"role": "user", "content": "hi"}]}, "t")
-        return r.status_code, json.loads(r.body)
+        return r.status_code, r.headers.get("x-proxy-channel"), \
+            mock.calls.get("http://up-a/v1/chat/completions", [])
 
-    status, data = asyncio.run(run())
-    assert status == 404
-    assert "no enabled channel" in data["error"]["message"]
+    status, chan, calls = asyncio.run(run())
+    assert status == 200 and chan == "a"
+    assert calls and calls[0]["model"] == "gpt-4o-mini", calls
+    asyncio.run(engine.close())
+
+
+def test_missing_model_falls_back_with_round_robin(tmp_clean):
+    mock = MockUpstream()
+    engine, store, sel = build_engine(tmp_clean, mock.handler)
+
+    async def run():
+        configured_store_add(store, [dict(CH_A), dict(CH_B)])
+        chans = []
+        for i in range(4):
+            r = await engine.proxy_chat("openai_chat", {
+                "messages": [{"role": "user", "content": f"msg {i}"}]}, "t")
+            assert r.status_code == 200, r.body
+            chans.append(r.headers.get("x-proxy-channel"))
+        return chans
+
+    chans = asyncio.run(run())
+    assert chans.count("a") == 2 and chans.count("b") == 2, chans
+    for url in ("http://up-a/v1/chat/completions", "http://up-b/v1/chat/completions"):
+        assert all(c.get("model") == "gpt-4o-mini" for c in mock.calls[url]), url
+    asyncio.run(engine.close())
+
+
+def test_fallback_stream_substitutes_model(tmp_clean):
+    mock = MockUpstream()
+    engine, store, sel = build_engine(tmp_clean, mock.stream_handler)
+
+    async def run():
+        configured_store_add(store, [dict(CH_A)])
+        r = await engine.proxy_chat("openai_chat", {
+            "stream": True, "messages": [{"role": "user", "content": "hi"}]}, "t")
+        body = b"".join([c.encode() if isinstance(c, str) else c
+                         async for c in r.body_iterator])
+        return r.status_code, mock.calls.get("http://up-a/v1/chat/completions", []), body
+
+    status, calls, body = asyncio.run(run())
+    assert status == 200 and b"[DONE]" in body
+    assert calls and calls[0]["model"] == "gpt-4o-mini", calls
+    asyncio.run(engine.close())
+
+
+def test_no_channel_when_all_disabled(tmp_clean):
+    mock = MockUpstream()
+    engine, store, sel = build_engine(tmp_clean, mock.handler)
+
+    async def run():
+        configured_store_add(store, [dict(CH_A)])
+        store.config["channels"][0]["enabled"] = False
+        return await engine.proxy_chat("openai_chat", {
+            "messages": [{"role": "user", "content": "hi"}]}, "t")
+
+    r = asyncio.run(run())
+    assert r.status_code == 404
+    assert "no enabled channel" in json.loads(r.body)["error"]["message"]
     asyncio.run(engine.close())
 
 
@@ -557,11 +615,11 @@ def test_loadcheck_not_configured(tmp_clean):
 
 # ============ 渠道表单：按草稿拉取上游模型列表 ============
 
-def build_admin(tmp_path: Path, monkeypatch, mock: MockUpstream):
+def build_admin(tmp_path: Path, monkeypatch, mock: MockUpstream, settings=None):
     """构造管理面 ASGI client；上游 HTTP 请求走 MockTransport。"""
     import app.admin_api as admin_api
 
-    settings = make_settings(tmp_path)
+    settings = settings or make_settings(tmp_path)
     store = Store(settings.data_dir)
     asyncio.run(store.load())
     selector = ChannelSelector(store, settings.breaker_fail_threshold,
@@ -763,3 +821,255 @@ def test_numeric_named_channel_can_be_found_and_deleted(tmp_clean, monkeypatch):
     assert tested.status_code == 200 and tested.json()["ok"] is True
     assert deleted.json()["ok"] is True
     assert after.json()["channels"] == [], "数字名渠道必须能被真正删除"
+
+
+# ---------- 31. 模型兜底：embeddings 与上游模型名生成 ----------
+def test_embeddings_fallback_substitutes_model(tmp_clean):
+    calls: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url).endswith("/v1/embeddings"):
+            calls.append(json.loads(request.content))
+            return httpx.Response(200, json={"object": "list", "data": [
+                {"object": "embedding", "index": 0, "embedding": [0.1]}]})
+        return httpx.Response(404, json={"error": "not found"})
+
+    engine, store, sel = build_engine(tmp_clean, handler)
+
+    async def run():
+        configured_store_add(store, [dict(CH_A)])
+        return await engine.proxy_embeddings(
+            {"input": "hi", "model": "unknown-embed-model"}, "t")
+
+    r = asyncio.run(run())
+    assert r.status_code == 200
+    assert calls and calls[0]["model"] == "gpt-4o-mini", calls
+    asyncio.run(engine.close())
+
+
+def test_concrete_model_prefers_exact_declaration():
+    from app.selector import concrete_model
+
+    assert concrete_model({"models": ["claude-*", "claude-3-5-sonnet"]}, "x") \
+        == "claude-3-5-sonnet"
+    assert concrete_model({"models": ["claude-*"]}, "asked") == "asked"
+    assert concrete_model({"models": []}, "") == ""
+
+
+# ---------- 32. 跨实例配置同步 ----------
+def build_service_client(tmp_path: Path, settings, store, engine) -> httpx.AsyncClient:
+    app = create_service_app(engine, store, settings)
+    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                             base_url="http://data")
+
+
+class ClusterMock:
+    """模拟远端实例的 /cluster/config 接口。"""
+
+    def __init__(self):
+        self.gets: list[dict] = []
+        self.pushes: list[tuple[str, dict, dict]] = []
+        self.remote_config = {
+            "defaults": {}, "channels": [dict(CH_B)], "keys": [],
+            "cluster": {"peers": []}}
+
+    def handler(self, request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if request.method == "GET" and url.endswith("/cluster/config"):
+            self.gets.append(dict(request.headers))
+            return httpx.Response(200, json={"ok": True, "config": self.remote_config})
+        if request.method == "PUT" and url.endswith("/cluster/config"):
+            self.pushes.append((url, json.loads(request.content), dict(request.headers)))
+            return httpx.Response(200, json={"ok": True})
+        return httpx.Response(404, json={"error": "not found"})
+
+
+def test_cluster_config_token_auth(tmp_clean):
+    mock = MockUpstream()
+    engine, store, sel = build_engine(tmp_clean, mock.handler)
+    enabled = replace(make_settings(tmp_clean), cluster_sync_token="cluster-secret")
+    disabled = make_settings(tmp_clean)
+    auth = {"Authorization": "Bearer cluster-secret"}
+
+    async def run():
+        async with build_service_client(tmp_clean, enabled, store, engine) as c:
+            missing = await c.get("/cluster/config")
+            wrong = await c.get("/cluster/config",
+                                headers={"Authorization": "Bearer wrong"})
+            ok = await c.get("/cluster/config", headers=auth)
+        async with build_service_client(tmp_clean, disabled, store, engine) as c:
+            off = await c.get("/cluster/config", headers=auth)
+        return missing, wrong, ok, off
+
+    missing, wrong, ok, off = asyncio.run(run())
+    assert missing.status_code == 401 and missing.json()["error"]["code"] == "missing_token"
+    assert wrong.status_code == 401 and wrong.json()["error"]["code"] == "invalid_token"
+    assert ok.status_code == 200 and ok.json()["config"]["channels"] == []
+    assert off.status_code == 403 and off.json()["error"]["code"] == "sync_disabled"
+    asyncio.run(engine.close())
+
+
+def test_cluster_config_push_applies_and_backs_up(tmp_clean):
+    mock = MockUpstream()
+    engine, store, sel = build_engine(tmp_clean, mock.handler)
+    settings = replace(make_settings(tmp_clean), cluster_sync_token="tok")
+    configured_store_add(store, [dict(CH_A)])
+    asyncio.run(store.save_config())
+    incoming = {"defaults": {}, "channels": [dict(CH_B)],
+                "keys": [{"key": "sk-new", "name": "n", "enabled": True}]}
+    auth = {"Authorization": "Bearer tok"}
+
+    async def run():
+        async with build_service_client(tmp_clean, settings, store, engine) as c:
+            bad = await c.put("/cluster/config", json={"channels": "oops"}, headers=auth)
+            good = await c.put("/cluster/config", json=incoming, headers=auth)
+            after = await c.get("/cluster/config", headers=auth)
+        return bad, good, after
+
+    bad, good, after = asyncio.run(run())
+    assert bad.status_code == 400
+    assert good.status_code == 200 and good.json()["channels"] == 1
+    assert after.json()["config"]["keys"][0]["key"] == "sk-new"
+    assert [c["name"] for c in store.config["channels"]] == ["b"]
+    backup = store.config_path.parent / "config.yaml.bak"
+    assert backup.exists() and "a" in backup.read_text(encoding="utf-8")
+    asyncio.run(engine.close())
+
+
+def test_cluster_peer_crud(tmp_clean, monkeypatch):
+    """实例以 IP:PORT 为唯一标识；config.yaml 中只落 addr。"""
+    client, store = build_admin(tmp_clean, monkeypatch, MockUpstream())
+
+    async def run():
+        async with client:
+            added = await client.post("/api/cluster/peers", json={
+                "addr": "10.0.0.2:8000", "note": "异地"})
+            dup = await client.post("/api/cluster/peers", json={
+                "addr": "10.0.0.2:8000"})
+            listed = await client.get("/api/cluster/peers")
+            updated = await client.put("/api/cluster/peers/10.0.0.2:8000", json={
+                "addr": "10.0.0.2:8000", "enabled": False})
+            yaml_text = store.config_path.read_text(encoding="utf-8")
+            deleted = await client.delete("/api/cluster/peers/10.0.0.2:8000")
+            after = await client.get("/api/cluster/peers")
+        return added, dup, listed, updated, yaml_text, deleted, after
+
+    added, dup, listed, updated, yaml_text, deleted, after = asyncio.run(run())
+    assert added.status_code == 200 and dup.status_code == 409
+    assert listed.json()["sync_enabled"] is False
+    assert listed.json()["peers"][0]["addr"] == "10.0.0.2:8000"
+    assert updated.status_code == 200 and deleted.status_code == 200
+    assert after.json()["peers"] == []
+    # 落盘只记 addr：无 name / base_url 冗余字段
+    assert "addr: 10.0.0.2:8000" in yaml_text
+    assert "base_url" not in yaml_text.split("cluster:")[-1]
+
+
+def test_cluster_peer_legacy_config_migrates(tmp_clean, monkeypatch):
+    """旧格式（name + base_url）读入后自动迁移成 addr: IP:PORT。"""
+    client, store = build_admin(tmp_clean, monkeypatch, MockUpstream())
+    legacy = {"defaults": {}, "channels": [], "keys": [],
+              "cluster": {"peers": [{"name": "region-b",
+                                     "base_url": "http://10.0.0.9:8000/v1",
+                                     "enabled": True, "note": "旧"}]}}
+    store.config.clear()
+    store.config.update(legacy)
+    asyncio.run(store.save_config())
+    store.config.clear()
+    store.config.update(Store(store.data_dir)._load_yaml(store.config_path, skeleton=True))
+
+    async def run():
+        async with client:
+            listed = await client.get("/api/cluster/peers")
+            pushed = await client.post("/api/cluster/push", json={})
+            deleted = await client.delete("/api/cluster/peers/10.0.0.9:8000")
+        return listed, pushed, deleted
+
+    listed, pushed, deleted = asyncio.run(run())
+    peers = listed.json()["peers"]
+    assert peers[0]["addr"] == "10.0.0.9:8000" and peers[0]["note"] == "旧"
+    assert "name" not in peers[0] and "base_url" not in peers[0]
+    assert deleted.status_code == 200
+
+
+def test_cluster_peer_addr_only(tmp_clean, monkeypatch):
+    """新增实例只填 IP:PORT：粘贴完整 URL 会归一，非法地址拒绝。"""
+    client, store = build_admin(tmp_clean, monkeypatch, MockUpstream())
+
+    async def run():
+        async with client:
+            ok = await client.post("/api/cluster/peers", json={"addr": "10.0.0.2:8000"})
+            url = await client.post("/api/cluster/peers", json={
+                "addr": "http://10.0.0.3:8000/v1/"})
+            bad = await client.post("/api/cluster/peers", json={"addr": "abc"})
+            badport = await client.post("/api/cluster/peers", json={"addr": "10.0.0.4:99999"})
+            empty = await client.post("/api/cluster/peers", json={})
+            listed = await client.get("/api/cluster/peers")
+            # 编辑改址：以旧地址为路径，新地址成为唯一标识
+            upd = await client.put("/api/cluster/peers/10.0.0.2:8000",
+                                   json={"addr": "10.0.0.9:8000", "note": "改址"})
+            conflict = await client.put("/api/cluster/peers/10.0.0.9:8000",
+                                        json={"addr": "10.0.0.3:8000"})
+            after = await client.get("/api/cluster/peers")
+        return ok, url, bad, badport, empty, listed, upd, conflict, after
+
+    (ok, url, bad, badport, empty, listed, upd, conflict,
+     after) = asyncio.run(run())
+    assert ok.status_code == 200
+    assert url.status_code == 200  # 粘贴完整 URL 也接受
+    peers = {p["addr"]: p for p in listed.json()["peers"]}
+    assert peers["10.0.0.2:8000"]["note"] == ""
+    assert peers["10.0.0.3:8000"]["enabled"] is True
+    assert bad.status_code == 400 and badport.status_code == 400
+    assert empty.status_code == 400
+    assert upd.status_code == 200
+    assert conflict.status_code == 409  # 改到已存在的地址被拒
+    names = {p["addr"]: p for p in after.json()["peers"]}
+    assert "10.0.0.2:8000" not in names
+    assert names["10.0.0.9:8000"]["note"] == "改址"
+
+
+def test_cluster_pull_and_push(tmp_clean, monkeypatch):
+    mock = ClusterMock()
+    settings = replace(make_settings(tmp_clean), cluster_sync_token="tok")
+    client, store = build_admin(tmp_clean, monkeypatch, mock, settings)
+    configured_store_add(store, [dict(CH_A)])
+
+    async def run():
+        async with client:
+            await client.post("/api/cluster/peers", json={"addr": "peer-a:8000"})
+            pushed = await client.post("/api/cluster/push", json={})
+            pulled = await client.post("/api/cluster/pull", json={"name": "peer-a:8000"})
+        return pushed, pulled
+
+    pushed, pulled = asyncio.run(run())
+    assert pushed.json()["ok"] is True
+    assert len(mock.pushes) == 1
+    assert mock.pushes[0][0] == "http://peer-a:8000/cluster/config"
+    assert mock.pushes[0][2]["authorization"] == "Bearer tok"
+    assert [c["name"] for c in mock.pushes[0][1]["channels"]] == ["a"]
+
+    assert pulled.json()["ok"] is True and pulled.json()["channels"] == 1
+    assert mock.gets[0]["authorization"] == "Bearer tok"
+    assert [c["name"] for c in store.config["channels"]] == ["b"]
+    assert (store.config_path.parent / "config.yaml.bak").exists()
+
+
+def test_cluster_sync_disabled_without_token(tmp_clean, monkeypatch):
+    client, store = build_admin(tmp_clean, monkeypatch, ClusterMock())
+
+    async def run():
+        async with client:
+            return await client.post("/api/cluster/pull", json={"name": "none"})
+
+    r = asyncio.run(run())
+    assert r.status_code == 503 and "CLUSTER_SYNC_TOKEN" in r.json()["error"]
+
+
+def test_cluster_peer_url_and_validation():
+    from app.cluster_sync import peer_url, validate_config
+
+    assert peer_url("http://host:8000/v1/") == "http://host:8000/cluster/config"
+    assert validate_config({"channels": []}) is None
+    assert "channels" in validate_config({"channels": "bad"})
+    assert "peers" in validate_config({"cluster": {"peers": {}}})

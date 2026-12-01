@@ -11,14 +11,18 @@ data/
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import os
+import shutil
 import tempfile
 import time
 from pathlib import Path
 from typing import Any
 
 import yaml
+
+from .cluster_sync import peer_addr
 
 # 首次启动时生成的骨架配置（带注释示例，YAML 注释用户可直接阅读）
 _SKELETON_CONFIG = """\
@@ -56,6 +60,13 @@ keys: []
 #    name: "zhangsan-dev"
 #    note: "开发自用"
 #    enabled: true
+
+# 跨地集群：其他 llm-proxy 实例，只记 IP:PORT（同步令牌由环境变量 CLUSTER_SYNC_TOKEN 设置，不写入本文件）
+cluster:
+  peers: []
+#  - addr: 10.0.0.2:8000
+#    enabled: true
+#    note: "异地实例"
 """
 
 
@@ -139,10 +150,23 @@ class Store:
         for item in data.get("keys", []) or []:
             if isinstance(item, dict) and "key" in item:
                 item["key"] = str(item["key"])
+        cluster = data.get("cluster")
+        if isinstance(cluster, dict):
+            for item in cluster.get("peers", []) or []:
+                if not isinstance(item, dict):
+                    continue
+                # 旧配置（name + base_url）迁移成单一 addr: IP:PORT
+                addr = peer_addr(item)
+                if addr:
+                    for key in ("name", "base_url", "url"):
+                        item.pop(key, None)
+                    item["addr"] = addr
+                elif "name" in item:
+                    item["name"] = str(item["name"])
 
     @staticmethod
     def _empty_config() -> dict:
-        return {"defaults": {}, "channels": [], "keys": []}
+        return {"defaults": {}, "channels": [], "keys": [], "cluster": {"peers": []}}
 
     # ---------- 原子写 ----------
     def _atomic_write_yaml_sync(self, path: Path, data: Any) -> None:
@@ -158,6 +182,22 @@ class Store:
     async def save_config(self) -> None:
         async with self._write_lock:
             self._atomic_write_yaml_sync(self.config_path, self.config)
+            self._config_sig = self._config_signature()
+
+    async def replace_config(self, data: dict) -> None:
+        """用外部同步来的完整配置替换本地 config.yaml 并立即生效。
+
+        替换前把旧文件留一份 .bak，便于人工回滚；本方法持写锁，和
+        save_config / save_state 串行，避免与请求路径上的状态落盘交错。
+        """
+        new = copy.deepcopy(data)
+        self._normalize_config(new)
+        async with self._write_lock:
+            if self.config_path.exists():
+                shutil.copy2(self.config_path, str(self.config_path) + ".bak")
+            self._atomic_write_yaml_sync(self.config_path, new)
+            self.config.clear()
+            self.config.update(new)
             self._config_sig = self._config_signature()
 
     async def save_sessions(self) -> None:

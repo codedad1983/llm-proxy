@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+import copy
 import secrets
 import time
 from pathlib import Path
@@ -13,6 +14,8 @@ import yaml
 from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 
+from .cluster_sync import (check_sync_token, normalize_addr, peer_addr,
+                           peer_url, validate_config)
 from .config import AppSettings
 from .loadcheck import LoadChecker
 from .selector import ChannelSelector
@@ -358,6 +361,171 @@ def create_admin_app(settings: AppSettings, store: Store, selector: ChannelSelec
                     yield f"data: {yaml.safe_dump({'error': str(e)})}\n\n"
             from fastapi.responses import StreamingResponse
             return StreamingResponse(relay(), media_type="text/event-stream")
+
+    # ---------- 集群实例与配置同步 ----------
+    def cluster_cfg() -> dict:
+        cl = store.config.get("cluster")
+        if not isinstance(cl, dict):
+            cl = {}
+            store.config["cluster"] = cl
+        if not isinstance(cl.get("peers"), list):
+            cl["peers"] = []
+        return cl
+
+    def find_peer(name: str) -> dict | None:
+        """按地址查找实例；name 参数就是 IP:PORT（兼容旧配置按 name 匹配）。"""
+        for p in cluster_cfg()["peers"]:
+            if isinstance(p, dict) and (peer_addr(p) == name
+                                        or str(p.get("name") or "") == name):
+                return p
+        return None
+
+    def clean_peer(body: dict) -> dict | None:
+        """只填 IP:PORT：config.yaml 里仅记录 addr，不再冗余 name / base_url。"""
+        raw = str(body.get("addr") or body.get("base_url")
+                  or body.get("url") or body.get("name") or "")
+        addr = normalize_addr(raw)
+        if not addr:
+            return None
+        return {"addr": addr,
+                "enabled": bool(body.get("enabled", True)),
+                "note": str(body.get("note") or "").strip()}
+
+    @app.get("/api/cluster/peers")
+    async def list_peers(request: Request):
+        r = await guard(request)
+        if r:
+            return r
+        peers = [{"addr": peer_addr(p) or str(p.get("name") or ""),
+                  "enabled": bool(p.get("enabled", True)),
+                  "note": str(p.get("note") or "")}
+                 for p in cluster_cfg()["peers"] if isinstance(p, dict)]
+        return {"peers": peers,
+                "sync_enabled": bool(settings.cluster_sync_token),
+                "config_path": str(store.config_path)}
+
+    @app.post("/api/cluster/peers")
+    async def add_peer(request: Request):
+        r = await guard(request)
+        if r:
+            return r
+        peer = clean_peer(await request.json())
+        if not peer:
+            return JSONResponse({"error": "请填写实例地址（IP:PORT）"}, status_code=400)
+        if find_peer(peer["addr"]):
+            return JSONResponse({"error": f"实例 {peer['addr']} 已存在"}, status_code=409)
+        cluster_cfg()["peers"].append(peer)
+        await store.save_config()
+        return {"ok": True}
+
+    @app.put("/api/cluster/peers/{name}")
+    async def update_peer(name: str, request: Request):
+        r = await guard(request)
+        if r:
+            return r
+        old = find_peer(name)
+        if not old:
+            return JSONResponse({"error": "实例不存在"}, status_code=404)
+        peer = clean_peer(await request.json())
+        if not peer:
+            return JSONResponse({"error": "请填写实例地址（IP:PORT）"}, status_code=400)
+        dup = find_peer(peer["addr"])
+        if dup and dup is not old:
+            return JSONResponse({"error": f"实例 {peer['addr']} 已存在"}, status_code=409)
+        old.clear()
+        old.update(peer)
+        await store.save_config()
+        return {"ok": True}
+
+    @app.delete("/api/cluster/peers/{name}")
+    async def delete_peer(name: str, request: Request):
+        r = await guard(request)
+        if r:
+            return r
+        peers = cluster_cfg()["peers"]
+        before = len(peers)
+        cluster_cfg()["peers"] = [p for p in peers
+                                  if isinstance(p, dict) and not (peer_addr(p) == name
+                                                                  or str(p.get("name") or "") == name)]
+        if len(cluster_cfg()["peers"]) == before:
+            return JSONResponse({"error": "实例不存在"}, status_code=404)
+        await store.save_config()
+        return {"ok": True}
+
+    def sync_headers() -> dict[str, str]:
+        return {"Authorization": f"Bearer {settings.cluster_sync_token}"}
+
+    def sync_unavailable() -> JSONResponse | None:
+        if not settings.cluster_sync_token:
+            return JSONResponse({"error": "本实例未启用同步：请设置环境变量 CLUSTER_SYNC_TOKEN"},
+                                status_code=503)
+        return None
+
+    @app.post("/api/cluster/pull")
+    async def pull_config(request: Request):
+        r = await guard(request)
+        if r:
+            return r
+        unavailable = sync_unavailable()
+        if unavailable:
+            return unavailable
+        body = await request.json()
+        name = str(body.get("name") or "").strip()
+        peer = find_peer(name)
+        if not peer:
+            return JSONResponse({"error": "实例不存在"}, status_code=404)
+        addr = peer_addr(peer)
+        if not addr:
+            return JSONResponse({"error": "实例地址无效，请填写 IP:PORT"}, status_code=400)
+        url = peer_url(addr)
+        try:
+            async with _new_http_client(30) as client:
+                resp = await client.get(url, headers=sync_headers())
+        except httpx.HTTPError as e:
+            return {"ok": False, "message": f"连接失败: {e}"}
+        if resp.status_code != 200:
+            return {"ok": False, "message": f"HTTP {resp.status_code}: {resp.text[:200]}"}
+        data = resp.json().get("config")
+        problem = validate_config(data)
+        if problem:
+            return {"ok": False, "message": f"远端配置无效: {problem}"}
+        await store.replace_config(data)
+        return {"ok": True, "message": f"已从 {name} 拉取并生效",
+                "channels": len(data.get("channels", [])), "changed_at": time.time()}
+
+    @app.post("/api/cluster/push")
+    async def push_config(request: Request):
+        r = await guard(request)
+        if r:
+            return r
+        unavailable = sync_unavailable()
+        if unavailable:
+            return unavailable
+        body = await request.json()
+        names = body.get("names") or []
+        peers = cluster_cfg()["peers"]
+        targets = ([p for p in peers
+                    if names and (peer_addr(p) in names
+                                  or str(p.get("name") or "") in names)]
+                   if names else [p for p in peers if p.get("enabled", True)])
+        if not targets:
+            return {"ok": False, "message": "没有可推送的启用实例", "results": []}
+        payload = copy.deepcopy(store.config)
+        results = []
+        async with _new_http_client(30) as client:
+            for p in targets:
+                addr = peer_addr(p)
+                name = addr or str(p.get("name", ""))
+                url = peer_url(addr or str(p.get("base_url") or ""))
+                try:
+                    resp = await client.put(url, json=payload, headers=sync_headers())
+                    ok = resp.status_code == 200
+                    msg = "已同步" if ok else f"HTTP {resp.status_code}: {resp.text[:120]}"
+                except httpx.HTTPError as e:
+                    ok, msg = False, f"连接失败: {e}"
+                results.append({"name": name, "ok": ok, "message": msg})
+        return {"ok": all(x["ok"] for x in results), "results": results,
+                "changed_at": time.time()}
 
     return app
 
