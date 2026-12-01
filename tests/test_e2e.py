@@ -1038,11 +1038,14 @@ def test_cluster_pull_and_push(tmp_clean, monkeypatch):
     async def run():
         async with client:
             await client.post("/api/cluster/peers", json={"addr": "peer-a:8000"})
+            listed = await client.get("/api/cluster/peers")
             pushed = await client.post("/api/cluster/push", json={})
             pulled = await client.post("/api/cluster/pull", json={"name": "peer-a:8000"})
-        return pushed, pulled
+        return pushed, pulled, listed
 
-    pushed, pulled = asyncio.run(run())
+    pushed, pulled, listed = asyncio.run(run())
+    # 前端读取的是 d.sync_enabled（下划线），字段名必须与后端一致
+    assert listed.json()["sync_enabled"] is True
     assert pushed.json()["ok"] is True
     assert len(mock.pushes) == 1
     assert mock.pushes[0][0] == "http://peer-a:8000/cluster/config"

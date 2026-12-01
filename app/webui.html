@@ -524,7 +524,7 @@ function app(){
     // ---- 集群同步 ----
     async loadCluster(){
       try{ const d=await (await this.api('/api/cluster/peers')).json();
-        this.cluster.peers=d.peers||[]; this.cluster.syncEnabled=!!d.syncEnabled;
+        this.cluster.peers=d.peers||[]; this.cluster.syncEnabled=!!d.sync_enabled;
       }catch(e){}
     },
     openClusterForm(p){
