@@ -10,7 +10,6 @@ import time
 from pathlib import Path
 
 import httpx
-import yaml
 from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -18,6 +17,7 @@ from fastapi.staticfiles import StaticFiles
 from .cluster_sync import (check_sync_token, normalize_addr, peer_addr,
                            peer_url, validate_config)
 from .config import AppSettings
+from .engine import _sse_error
 from .loadcheck import LoadChecker
 from .selector import ChannelSelector
 from .store import Store
@@ -347,9 +347,9 @@ def create_admin_app(settings: AppSettings, store: Store, selector: ChannelSelec
                 headers["Authorization"] = f"Bearer {k['key']}"
                 break
         stream = bool(body.get("stream"))
-        async with httpx.AsyncClient(timeout=httpx.Timeout(
-                connect=10, read=600, write=30, pool=30)) as client:
-            if not stream:
+        timeout = httpx.Timeout(connect=10, read=600, write=30, pool=30)
+        if not stream:
+            async with _new_http_client(timeout) as client:
                 try:
                     resp = await client.post(url, json=body, headers=headers)
                     return JSONResponse({"stream": False, "status": resp.status_code,
@@ -358,16 +358,27 @@ def create_admin_app(settings: AppSettings, store: Store, selector: ChannelSelec
                 except httpx.HTTPError as e:
                     return JSONResponse({"stream": False, "status": 0,
                                          "data": {"raw": f"proxy 服务端口不可达: {e}"}})
-            # 流式：透传 SSE
-            async def relay():
+
+        # 流式：透传 SSE。client 必须创建在生成器内部——FastAPI 是在本函数返回
+        # 之后才开始消费生成器，届时若 client 由外层 async with 持有则已被关闭，
+        # 表现为「HTTP 200 但响应体 0 字节」（前端点发送无任何输出）。
+        async def relay():
+            async with _new_http_client(timeout) as client:
                 try:
-                    async with client.stream("POST", url, json=body, headers=headers) as resp:
+                    async with client.stream("POST", url, json=body,
+                                             headers=headers) as resp:
+                        if resp.status_code >= 400:
+                            detail = (await resp.aread()).decode("utf-8", "replace")[:800]
+                            yield _sse_error(endpoint, f"HTTP {resp.status_code}: {detail}")
+                            return
                         async for chunk in resp.aiter_text():
                             yield chunk
                 except httpx.HTTPError as e:
-                    yield f"data: {yaml.safe_dump({'error': str(e)})}\n\n"
-            from fastapi.responses import StreamingResponse
-            return StreamingResponse(relay(), media_type="text/event-stream")
+                    yield _sse_error(endpoint, f"proxy 服务端口不可达: {e}")
+        from fastapi.responses import StreamingResponse
+        return StreamingResponse(relay(), media_type="text/event-stream",
+                                 headers={"Cache-Control": "no-cache",
+                                          "X-Accel-Buffering": "no"})
 
     # ---------- 集群实例与配置同步 ----------
     def cluster_cfg() -> dict:

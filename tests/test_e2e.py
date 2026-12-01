@@ -1130,3 +1130,77 @@ def test_local_mode_env_defaults(monkeypatch):
     s2 = load_settings()
     assert s2.local_mode is False
     assert s2.admin_password == "secret" and s2.cluster_sync_token == "tok"
+
+
+# ---------- 43. Playground 流式：SSE 透传（回归：client 在生成器消费前被关闭 → 0 字节） ----------
+def test_playground_stream_relay(tmp_clean, monkeypatch):
+    """流式转发必须把 SSE 分块原样送达客户端，且错误要以 SSE error 收尾。"""
+    import app.admin_api as admin_api
+
+    def sse_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/chat/completions":
+            return httpx.Response(200, content=openai_sse_body(),
+                                  headers={"content-type": "text/event-stream"})
+        return httpx.Response(404, json={"error": "not found"})
+
+    settings = make_settings(tmp_clean)
+    store = Store(settings.data_dir)
+    asyncio.run(store.load())
+    selector = ChannelSelector(store, settings.breaker_fail_threshold,
+                               settings.breaker_cooldown)
+    monkeypatch.setattr(admin_api, "_new_http_client",
+                        lambda timeout: httpx.AsyncClient(
+                            transport=httpx.MockTransport(sse_handler)))
+    admin = create_admin_app(settings, store, selector)
+
+    async def run():
+        async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=admin), base_url="http://admin",
+                headers={"X-Admin-Password": "test"}) as c:
+            r = await c.post("/api/playground", json={
+                "endpoint": "openai_chat", "key": "", "model": "gpt-4o-mini",
+                "stream": True, "messages": [{"role": "user", "content": "hi"}]})
+            return r
+
+    r = asyncio.run(run())
+    assert r.status_code == 200
+    assert r.headers["content-type"].startswith("text/event-stream")
+    text = r.text
+    assert "data: [DONE]" in text, f"SSE 空转发（0 字节回归）: {text!r}"
+    joined = "".join(
+        json.loads(l[5:])["choices"][0]["delta"].get("content", "")
+        for l in text.splitlines()
+        if l.startswith("data:") and "[DONE]" not in l
+        and json.loads(l[5:]).get("choices"))
+    assert joined == "Hello"
+
+
+# ---------- 44. Playground 流式：上游 4xx 以 SSE error 呈现（不能静默 0 字节） ----------
+def test_playground_stream_upstream_4xx_as_sse_error(tmp_clean, monkeypatch):
+    import app.admin_api as admin_api
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(400, json={"error": {"message": "bad request"}})
+
+    settings = make_settings(tmp_clean)
+    store = Store(settings.data_dir)
+    asyncio.run(store.load())
+    selector = ChannelSelector(store, settings.breaker_fail_threshold,
+                               settings.breaker_cooldown)
+    monkeypatch.setattr(admin_api, "_new_http_client",
+                        lambda timeout: httpx.AsyncClient(
+                            transport=httpx.MockTransport(handler)))
+    admin = create_admin_app(settings, store, selector)
+
+    async def run():
+        async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=admin), base_url="http://admin",
+                headers={"X-Admin-Password": "test"}) as c:
+            return await c.post("/api/playground", json={
+                "endpoint": "openai_chat", "key": "", "model": "m",
+                "stream": True, "messages": [{"role": "user", "content": "hi"}]})
+
+    r = asyncio.run(run())
+    assert r.status_code == 200
+    assert '"error"' in r.text and "HTTP 400" in r.text
+    assert "[DONE]" in r.text  # 前端能收到终止帧，不会悬挂

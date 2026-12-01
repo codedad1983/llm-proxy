@@ -336,13 +336,15 @@
         <button @click="loadModels()" class="text-sm text-gray-600 border rounded px-2 py-1.5 hover:bg-gray-50"
                 title="重新读取渠道配置中的模型列表">↻</button>
         <label class="flex items-center gap-1"><input type="checkbox" x-model="pg.stream"> 流式</label>
+        <label x-show="pg.stream" class="flex items-center gap-1" title="勾选后显示未经解析的 SSE 原始行">
+          <input type="checkbox" x-model="pg.raw"> 原始SSE</label>
         <button @click="runPlayground()" :disabled="pg.running" class="bg-blue-600 text-white px-3 py-1.5 rounded"
                 x-text="pg.running?'请求中…':'发送'"></button>
       </div>
       <textarea x-model="pg.prompt" rows="5" class="w-full border rounded p-2 text-sm"
                 placeholder="输入一条 user 消息测试（多轮对话请从调用方 SDK 测试）"></textarea>
       <pre class="bg-white border rounded p-3 text-xs whitespace-pre-wrap max-h-[50vh] overflow-y-auto"
-           x-text="pg.output || '(响应输出)'"></pre>
+           x-text="(pg.raw?pg.rawText:pg.output) || '(响应输出)'"></pre>
     </main>
   </div>
 </div>
@@ -365,7 +367,8 @@ function app(){
     lcTest:{running:false, result:null},
     logs:[], logTotal:0, logOffset:0, logDates:[],
     logFilter:{date:'', channel:'', key:'', status:''},
-    pg:{endpoint:'openai_chat', key:'', model:'', models:[], customModel:'', stream:true, prompt:'', output:'', running:false},
+    pg:{endpoint:'openai_chat', key:'', model:'', models:[], customModel:'',
+       stream:true, raw:false, prompt:'', output:'', rawText:'', running:false},
     cluster:{peers:[], syncEnabled:false, result:'', busy:false,
              form:{show:false, editing:false, err:'', editingName:'',
                    f:{addr:'', note:'', enabled:true}}},
@@ -597,27 +600,56 @@ function app(){
       if(!this.pg.model && ids.length) this.pg.model=ids[0];
     },
     async runPlayground(){
-      this.pg.running=true; this.pg.output='';
+      this.pg.running=true; this.pg.output=''; this.pg.rawText='';
       const model=this.pg.model==='__custom__'?this.pg.customModel:this.pg.model;
       if(!model){ this.pg.output='错误: 请先选择或填写 model'; this.pg.running=false; return; }
       const body={endpoint:this.pg.endpoint, key:this.pg.key, model:model,
                   stream:this.pg.stream,
                   messages:[{role:'user', content:this.pg.prompt}]};
+      if(this.pg.endpoint==='anthropic_messages') body.max_tokens=1024; // Anthropic 必填
       try{
         const r=await this.api('/api/playground',{method:'POST', body:JSON.stringify(body)});
         if(!this.pg.stream){
           const d=await r.json();
           this.pg.output=`HTTP ${d.status}\n`+JSON.stringify(d.data,null,2);
         } else {
+          // SSE：累积原始行，同时解析增量文本实时展示
           const reader=r.body.getReader(); const dec=new TextDecoder();
+          let buf='';
           for(;;){
             const {done,value}=await reader.read();
             if(done) break;
-            this.pg.output+=dec.decode(value,{stream:true});
+            const s=dec.decode(value,{stream:true});
+            this.pg.rawText+=s; buf+=s;
+            let i;
+            while((i=buf.indexOf('\n'))>=0){
+              const line=buf.slice(0,i).trim(); buf=buf.slice(i+1);
+              if(line.startsWith('data:')) this.pg.output+=this.sseDelta(line.slice(5).trim());
+            }
           }
+          // 流结束：收尾解析最后一行；没有增量文本可显示时回退为原始输出
+          if(buf.trim().startsWith('data:'))
+            this.pg.output+=this.sseDelta(buf.trim().slice(5).trim());
+          if(!this.pg.output) this.pg.raw=true;
         }
       }catch(e){ this.pg.output='错误: '+e; }
       this.pg.running=false; this.loadLogs(0);
+    },
+    // 从一行 SSE data 载荷提取增量文本（兼容 OpenAI chunk / Anthropic 事件 / 错误）
+    sseDelta(payload){
+      if(!payload || payload==='[DONE]') return '';
+      let o; try{ o=JSON.parse(payload); }catch(e){ return payload+'\n'; }
+      if(o.error) return '[错误] '+(o.error.message||JSON.stringify(o.error))+'\n';
+      const d=o.delta;
+      if(d && typeof d==='object'){
+        if(typeof d.text==='string') return d.text;          // Anthropic content_block_delta
+        if(typeof d.content==='string') return d.content;    // OpenAI chunk delta
+      }
+      const c=(o.choices&&o.choices[0]&&o.choices[0].delta)||null;
+      if(c && typeof c.content==='string') return c.content;
+      if(o.type==='message_stop') return '\n';
+      if(o.type && o.type!=='content_block_delta' && o.type!=='text_delta') return '';
+      return '';
     },
   };
 }
