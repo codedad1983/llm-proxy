@@ -111,6 +111,8 @@ Playground 的模型下拉来自所有已启用渠道声明的精确模型名（
 
 WebUI 布局横向自适应窗口宽度：各页面铺满视口，表格用百分比列宽随窗口缩放，弹窗按视口比例伸缩。
 
+WebUI 的外部依赖（Tailwind、Alpine.js）已内置在 `app/static/` 并由管理面 `/static/*` 提供，页面不引用任何公网 CDN，内网与离线环境同样可用。
+
 ### 集群同步（WebUI「集群同步」页）
 
 在每台实例的 `config.yaml` 里维护 `cluster.peers`，每项**只记 `addr: IP:PORT`**（如 `addr: 10.0.0.2:8000`，可带 `enabled` / `note`），并确保各实例设置了**相同**的 `CLUSTER_SYNC_TOKEN`。WebUI 页面新增实例时同样**只需填 `IP:PORT`**（粘贴完整 URL 也可，会自动归一）。旧配置里的 `name` + `base_url` 字段读取时会自动迁移成 `addr`。页面中：

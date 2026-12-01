@@ -13,6 +13,7 @@ import httpx
 import yaml
 from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 
 from .cluster_sync import (check_sync_token, normalize_addr, peer_addr,
                            peer_url, validate_config)
@@ -30,6 +31,11 @@ VALIDATOR_NOTES = """\
 
 def create_admin_app(settings: AppSettings, store: Store, selector: ChannelSelector) -> FastAPI:
     app = FastAPI(title="LLM Proxy (admin)", docs_url=None, redoc_url=None)
+
+    # 前端外部依赖（Tailwind / Alpine）已随项目内置，离线可用，不访问公网 CDN
+    _static = Path(__file__).parent / "static"
+    if _static.is_dir():
+        app.mount("/static", StaticFiles(directory=str(_static)), name="static")
 
     # 每个请求前探测 config.yaml 是否被外部手工修改，保证页面与接口读到最新值
     @app.middleware("http")
