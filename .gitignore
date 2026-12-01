@@ -22,3 +22,8 @@ Thumbs.db
 
 # 助手工作区
 .workbuddy/
+
+# Electron 桌面版
+node_modules/
+desktop/dist-electron/
+desktop/python/

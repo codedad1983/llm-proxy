@@ -1,0 +1,39 @@
+{
+  "name": "llm-proxy-desktop",
+  "productName": "LLM Proxy",
+  "version": "0.1.0",
+  "description": "LLM Proxy 本地模式桌面版：双击启动，仅渠道路由（无虚拟 Key、无集群同步）",
+  "main": "main.js",
+  "author": "codedad1983",
+  "license": "MIT",
+  "scripts": {
+    "start": "electron .",
+    "fetch-python": "node scripts/fetch-python.js",
+    "prepare-deps": "node scripts/prepare-deps.js",
+    "dist": "npm run fetch-python && npm run prepare-deps && electron-builder",
+    "dist:system": "electron-builder",
+    "dist:win": "npm run fetch-python && npm run prepare-deps && electron-builder --win",
+    "dist:linux": "npm run fetch-python && npm run prepare-deps && electron-builder --linux",
+    "dist:mac": "npm run fetch-python && npm run prepare-deps && electron-builder --mac"
+  },
+  "devDependencies": {
+    "electron": "^33.0.0",
+    "electron-builder": "^25.1.8"
+  },
+  "build": {
+    "appId": "com.codedad.llmproxy",
+    "productName": "LLM Proxy",
+    "directories": { "output": "dist-electron" },
+    "files": ["main.js", "preload.js", "package.json"],
+    "extraResources": [
+      { "from": "../main.py", "to": "app/main.py" },
+      { "from": "../app", "to": "app/app" },
+      { "from": "../requirements.txt", "to": "app/requirements.txt" },
+      { "from": "python", "to": "python", "filter": ["**/*"] }
+    ],
+    "win": { "target": [{ "target": "nsis", "arch": ["x64"] }] },
+    "nsis": { "oneClick": true, "artifactName": "${productName}-Setup-${version}.${ext}" },
+    "linux": { "target": ["AppImage", "deb"], "category": "Development", "maintainer": "codedad1983 <codedad1983@gmail.com>" },
+    "mac": { "target": ["dmg"], "category": "public.app-category.developer-tools" }
+  }
+}

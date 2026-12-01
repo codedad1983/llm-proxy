@@ -21,6 +21,10 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
+def _env_bool(name: str) -> bool:
+    return _env(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
 @dataclass(frozen=True)
 class AppSettings:
     proxy_host: str
@@ -44,16 +48,21 @@ class AppSettings:
     session_ttl: float
     # 跨实例配置同步令牌（数据面 /cluster/config 的 Bearer Token；空=禁用）
     cluster_sync_token: str = ""
+    # 本地工作模式：跳过虚拟 Key 认证与集群同步，仅做渠道路由（桌面版单机使用）
+    local_mode: bool = False
 
 
 def load_settings() -> AppSettings:
+    local_mode = _env_bool("LOCAL_MODE")
     return AppSettings(
-        proxy_host=_env("PROXY_HOST", "0.0.0.0"),
+        # 本地模式一律只绑回环，避免单机实例意外暴露
+        proxy_host=_env("PROXY_HOST", "127.0.0.1" if local_mode else "0.0.0.0"),
         proxy_port=_env_int("PROXY_PORT", 8000),
         admin_host=_env("ADMIN_HOST", "127.0.0.1"),
         admin_port=_env_int("ADMIN_PORT", 8500),
         data_dir=Path(_env("DATA_DIR", "data")),
-        admin_password=_env("ADMIN_PASSWORD", ""),
+        # 本地模式回环绑定即安全，忽略管理口令
+        admin_password="" if local_mode else _env("ADMIN_PASSWORD", ""),
         connect_timeout=float(_env("CONNECT_TIMEOUT", "10")),
         read_timeout=float(_env("READ_TIMEOUT", "120")),
         stream_idle_timeout=float(_env("STREAM_IDLE_TIMEOUT", "180")),
@@ -63,5 +72,6 @@ def load_settings() -> AppSettings:
         load_check_timeout=float(_env("LOAD_CHECK_TIMEOUT", "5")),
         load_check_ttl=float(_env("LOAD_CHECK_TTL", "10")),
         session_ttl=float(_env("SESSION_TTL", "86400")),
-        cluster_sync_token=_env("CLUSTER_SYNC_TOKEN", ""),
+        cluster_sync_token="" if local_mode else _env("CLUSTER_SYNC_TOKEN", ""),
+        local_mode=local_mode,
     )

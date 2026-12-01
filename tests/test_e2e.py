@@ -1073,6 +1073,60 @@ def test_cluster_peer_url_and_validation():
     from app.cluster_sync import peer_url, validate_config
 
     assert peer_url("http://host:8000/v1/") == "http://host:8000/cluster/config"
+    assert peer_url("10.0.0.2:8000") == "http://10.0.0.2:8000/cluster/config"
     assert validate_config({"channels": []}) is None
     assert "channels" in validate_config({"channels": "bad"})
     assert "peers" in validate_config({"cluster": {"peers": {}}})
+
+
+# ---------- 42. 本地工作模式 ----------
+def test_local_mode_skips_keys_and_cluster(tmp_clean):
+    """本地模式：数据面免虚拟 Key、不注册 /cluster/config；管理面免口令。"""
+    mock = MockUpstream()
+    engine, store, sel = build_engine(tmp_clean, mock.handler)
+    configured_store_add(store, [dict(CH_A)])
+    local = replace(make_settings(tmp_clean), local_mode=True,
+                    admin_password="", cluster_sync_token="")
+    body = {"model": "gpt-4o-mini",
+            "messages": [{"role": "user", "content": "hi"}]}
+
+    async def run():
+        async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(
+                    app=create_service_app(engine, store, local)),
+                base_url="http://data") as c:
+            nokey = await c.post("/v1/chat/completions", json=body)
+            models = await c.get("/v1/models")
+            sync_get = await c.get("/cluster/config")
+            sync_put = await c.put("/cluster/config", json={"channels": []})
+        async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(
+                    app=create_admin_app(local, store, sel)),
+                base_url="http://admin") as c:
+            st = await c.get("/api/status")
+        return nokey, models, sync_get, sync_put, st
+
+    nokey, models, sync_get, sync_put, st = asyncio.run(run())
+    assert nokey.status_code == 200 and nokey.json()["id"] == "chatcmpl-1"
+    assert models.status_code == 200
+    assert sync_get.status_code == 404 and sync_put.status_code == 404
+    assert st.status_code == 200 and st.json()["local_mode"] is True
+    asyncio.run(engine.close())
+
+
+def test_local_mode_env_defaults(monkeypatch):
+    """LOCAL_MODE=1：默认绑回环、忽略管理口令与同步令牌。"""
+    from app.config import load_settings
+
+    monkeypatch.setenv("LOCAL_MODE", "1")
+    monkeypatch.setenv("ADMIN_PASSWORD", "secret")
+    monkeypatch.setenv("CLUSTER_SYNC_TOKEN", "tok")
+    s = load_settings()
+    assert s.local_mode is True
+    assert s.proxy_host == "127.0.0.1"
+    assert s.admin_password == "" and s.cluster_sync_token == ""
+
+    monkeypatch.delenv("LOCAL_MODE")
+    s2 = load_settings()
+    assert s2.local_mode is False
+    assert s2.admin_password == "secret" and s2.cluster_sync_token == "tok"

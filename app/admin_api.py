@@ -325,7 +325,8 @@ def create_admin_app(settings: AppSettings, store: Store, selector: ChannelSelec
                               "cooldown_left": max(0, b.get("cooldown_until", 0) - now)}
         return {"breakers": breakers,
                 "channels": len(selector.all_channels()),
-                "sessions": len(store.sessions.get("sessions", {}))}
+                "sessions": len(store.sessions.get("sessions", {})),
+                "local_mode": bool(settings.local_mode)}
 
     # ---------- Playground：转发到本机服务端口 ----------
     @app.post("/api/playground")

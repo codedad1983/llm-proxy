@@ -1,6 +1,6 @@
 # LLM Proxy
 
-多模型推理网关：把多个上游推理服务聚合为一个统一入口，带 Web 管理面板。
+多模型推理网关：把多个上游推理服务聚合为一个统一入口，带 Web 管理面板。  
 支持负载均衡、会话保持、首字节前重试、超时熔断。裸 Python 直跑，无数据库（YAML + JSONL 持久化）。
 
 需求详见 [REQUIREMENTS.md](REQUIREMENTS.md)。
@@ -21,47 +21,78 @@ python main.py
 
 ## 环境变量
 
-| 变量 | 默认 | 说明 |
-|---|---|---|
-| `PROXY_HOST` / `PROXY_PORT` | `0.0.0.0` / `8000` | 数据面绑定 |
-| `ADMIN_HOST` / `ADMIN_PORT` | `127.0.0.1` / `8500` | 管理面绑定 |
-| `ADMIN_PASSWORD` | 空 | 管理口令；为空则仅靠本机绑定保护 |
-| `DATA_DIR` | `./data` | 配置/会话/日志目录 |
-| `CONNECT_TIMEOUT` / `READ_TIMEOUT` / `STREAM_IDLE_TIMEOUT` | 10 / 120 / 180 | 全局超时（秒），渠道可覆盖 |
-| `MAX_RETRIES` | 2 | 首字节前额外重试次数 |
-| `BREAKER_FAIL_THRESHOLD` / `BREAKER_COOLDOWN` | 3 / 30 | 熔断阈值 / 冷却秒数 |
-| `SESSION_TTL` | 86400 | 会话粘性表 TTL（秒） |
-| `LOAD_CHECK_TIMEOUT` / `LOAD_CHECK_TTL` | 5 / 10 | 负载探测默认超时 / 缓存秒数（渠道可覆盖） |
-| `CLUSTER_SYNC_TOKEN` | 空 | 跨实例配置同步令牌；**留空则同步接口全部关闭** |
+| 变量                                                         | 默认                   | 说明                        |
+| ---------------------------------------------------------- | -------------------- | ------------------------- |
+| `PROXY_HOST` / `PROXY_PORT`                                | `0.0.0.0` / `8000`   | 数据面绑定                     |
+| `ADMIN_HOST` / `ADMIN_PORT`                                | `127.0.0.1` / `8500` | 管理面绑定                     |
+| `ADMIN_PASSWORD`                                           | 空                    | 管理口令；为空则仅靠本机绑定保护          |
+| `DATA_DIR`                                                 | `./data`             | 配置/会话/日志目录                |
+| `CONNECT_TIMEOUT` / `READ_TIMEOUT` / `STREAM_IDLE_TIMEOUT` | 10 / 120 / 180       | 全局超时（秒），渠道可覆盖             |
+| `MAX_RETRIES`                                              | 2                    | 首字节前额外重试次数                |
+| `BREAKER_FAIL_THRESHOLD` / `BREAKER_COOLDOWN`              | 3 / 30               | 熔断阈值 / 冷却秒数               |
+| `SESSION_TTL`                                              | 86400                | 会话粘性表 TTL（秒）              |
+| `LOAD_CHECK_TIMEOUT` / `LOAD_CHECK_TTL`                    | 5 / 10               | 负载探测默认超时 / 缓存秒数（渠道可覆盖）    |
+| `CLUSTER_SYNC_TOKEN`                                       | 空                    | 跨实例配置同步令牌；**留空则同步接口全部关闭** |
+| `LOCAL_MODE`                                               | 空                    | 置 `1` 启用本地工作模式（见下）        |
+
+## 本地工作模式
+
+`python main.py --local`（或 `LOCAL_MODE=1`）启用，面向单机自用：
+
+- **跳过虚拟 Key 认证**：数据面 `/v1/*` 无需 `Authorization` 直接调用，WebUI 隐藏「Key 管理」页，Playground 无需选 Key
+- **跳过集群同步**：数据面不注册 `/cluster/config`（404），管理面集群接口返回 503，WebUI 隐藏「集群同步」页
+- **仅做渠道路由**：渠道 CRUD、负载探测、加权轮询、会话粘性、熔断、重试、日志全部保留
+- 安全上自动收紧：数据面默认绑 `127.0.0.1`，忽略 `ADMIN_PASSWORD` 与 `CLUSTER_SYNC_TOKEN`（回环绑定即安全）
+- 管理面板标题栏显示「本地模式」徽标
+
+## 桌面版（Electron，Windows / Linux / macOS）
+
+`desktop/` 是 Electron 壳：双击启动即以**本地工作模式**拉起 Python 后端（`python main.py --local`），就绪后打开管理面板窗口，退出时回收后端进程。
+
+- **全内嵌零依赖**：构建时 `npm run dist` 自动下载 [python-build-standalone](https://github.com/astral-sh/python-build-standalone)（GitHub 直连 + npmmirror 镜像双源）并预装全部依赖到 `desktop/python/`，安装包自带 Python 与依赖，**目标机器无需安装任何东西，双击即用**
+- 无内嵌 Python 时回退：`PYTHON_PATH` 环境变量 → 系统 PATH（要求 Python ≥ 3.12，首启自动 pip install）
+- 首次运行自动 `pip install -r requirements.txt`（仅系统 Python 回退 路径需要）
+- 数据目录在系统用户数据目录（如 `%APPDATA%/llm-proxy-desktop/data`），与应用安装位置解耦
+- 端口占用、后端异常退出都有对话框提示；单实例锁防止重复启动
+
+构建三平台安装包（产物在 `desktop/dist-electron/`）：
+
+```bash
+cd desktop
+npm install
+npm run dist        # 含内嵌 Python 下载与依赖预装；dist:win / dist:linux / dist:mac 指定平台
+npm run dist:system # 跳过内嵌，产物依赖目标机器系统 Python
+```
+
+推 `v*` 标签或手动触发 GitHub Actions（`.github/workflows/desktop-build.yml`）可在 CI 上产出 Windows NSIS 安装器、Linux AppImage/deb、macOS DMG。
 
 ## 对外端点（虚拟 Key 认证：`Authorization: Bearer sk-proxy-...`）
 
-| 端点 | 说明 |
-|---|---|
-| `POST /v1/chat/completions` | OpenAI 格式，支持 `stream` |
-| `POST /v1/messages` | Anthropic 格式，支持 `stream` |
-| `POST /v1/messages/count_tokens` | 粗估 token 数 |
-| `POST /v1/responses` | OpenAI Responses API |
-| `POST /v1/embeddings` | 向量化 |
-| `GET  /v1/models` | 聚合全部渠道模型 |
+| 端点                               | 说明                       |
+| -------------------------------- | ------------------------ |
+| `POST /v1/chat/completions`      | OpenAI 格式，支持 `stream`    |
+| `POST /v1/messages`              | Anthropic 格式，支持 `stream` |
+| `POST /v1/messages/count_tokens` | 粗估 token 数               |
+| `POST /v1/responses`             | OpenAI Responses API     |
+| `POST /v1/embeddings`            | 向量化                      |
+| `GET  /v1/models`                | 聚合全部渠道模型                 |
 
 跨协议互转：Anthropic 请求可路由到 OpenAI/Gemini/Ollama 上游，反之亦然；无法映射的字段静默丢弃并在响应头 `X-Proxy-Dropped` 告警。
 
 ### 跨实例配置同步接口（Bearer `CLUSTER_SYNC_TOKEN`，不走虚拟 Key）
 
-| 端点 | 说明 |
-|---|---|
-| `GET  /cluster/config` | 拉取本机完整 config.yaml 内容 |
-| `PUT /cluster/config` | 用请求体中的完整配置替换本机 config.yaml，原子落盘后立即生效 |
+| 端点                     | 说明                                   |
+| ---------------------- | ------------------------------------ |
+| `GET  /cluster/config` | 拉取本机完整 config.yaml 内容                |
+| `PUT /cluster/config`  | 用请求体中的完整配置替换本机 config.yaml，原子落盘后立即生效 |
 
 令牌未设置时两个接口一律返回 403；令牌错误返回 401。推送前目标机会把旧文件备份为 `config.yaml.bak`，可人工回滚。
 
 ## 上游协议
 
-渠道 `protocol` 支持：`openai`（OpenAI/DeepSeek/Qwen/vLLM…）、`anthropic`、`gemini`、`ollama`。
-渠道 `models` 支持通配符（如 `claude-*`），请求按 `model` 名筛候选渠道。
+渠道 `protocol` 支持：`openai`（OpenAI/DeepSeek/Qwen/vLLM…）、`anthropic`、`gemini`、`ollama`。  
+渠道 `models` 支持通配符（如 `claude-*`），请求按 `model` 名筛候选渠道。  
 请求**未带 `model`**、或 `model` 不在任何已启用渠道的声明列表中时，候选集回退为**全部已启用渠道**，继续按负载探测与权重轮询挑选；发给上游的 `model` 会自动换成被选中渠道声明的精确模型名（只有通配符声明时沿用请求值）。
-
 
 ## 负载探测路由（可选，按渠道配置）
 
@@ -88,7 +119,7 @@ channels:
 ## 测试
 
 ```bash
-python -m pytest tests/ -v          # 41 项端到端：负载/重试/熔断/会话粘性/协议转换/流式/负载探测/模型兜底/热加载/集群同步
+python -m pytest tests/ -v          # 43 项端到端：负载/重试/熔断/会话粘性/协议转换/流式/负载探测/模型兜底/热加载/集群同步/本地模式
 python tools/mock_upstream.py 9099  # 起一个 mock 上游做手工联调（含 /load 探测端点）
 ```
 
