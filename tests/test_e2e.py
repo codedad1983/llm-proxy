@@ -1264,3 +1264,66 @@ def test_playground_nonstream_errors_surfaced(tmp_clean, monkeypatch):
     # 服务端口不可达：status=0 + 提示信息
     assert ddead["status"] == 0
     assert "不可达" in ddead["data"]["raw"]
+
+
+# ---------- 46. /v1/responses：客户端复用 chat 的 messages 字段时必须兜底 ----------
+def test_responses_request_accepts_chat_messages_fallback():
+    """无 input 只有 messages 的 responses 请求（旧 Playground 形态）不能转出空
+    messages——否则上游报 "messages must be a non-empty list"（HTTP 502）。"""
+    from app.ir import Dropped
+    from app.transform import responses as resp_t
+
+    ir = resp_t.request_to_ir(
+        {"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "hi"}]},
+        Dropped())
+    assert ir["messages"] == [{"role": "user", "content": "hi"}]
+
+    # 标准 input 形态优先级不受影响；两者都在时以 input 为准
+    ir2 = resp_t.request_to_ir(
+        {"model": "m", "input": "std", "messages": [{"role": "user", "content": "x"}]},
+        Dropped())
+    assert ir2["messages"][0]["content"] == "std"
+
+    # input 显式空列表：保持空（合法的上游 400 场景，不被 messages 兜底污染）
+    ir3 = resp_t.request_to_ir({"model": "m", "input": []}, Dropped())
+    assert ir3["messages"] == []
+
+
+def test_responses_endpoint_with_chat_messages_body(tmp_clean):
+    """数据面 /v1/responses 收到 chat 风格 body（messages，无 input）：
+    上游应收到非空 messages，客户端拿到 responses 形状 200，而非 502。"""
+    mock = MockUpstream()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url).endswith("/v1/chat/completions"):
+            body = json.loads(request.content)
+            assert body["messages"], "上游收到空 messages"
+            return httpx.Response(200, json={
+                "id": "chatcmpl-1", "object": "chat.completion", "model": body["model"],
+                "choices": [{"index": 0, "message": {"role": "assistant",
+                                                     "content": "pong"},
+                             "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3}})
+        return httpx.Response(404, json={"error": "not found"})
+
+    engine, store, sel = build_engine(tmp_clean, handler)
+    configured_store_add(store, [dict(CH_A)])
+
+    async def run():
+        async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(
+                    app=create_service_app(engine, store, make_settings(tmp_clean))),
+                base_url="http://data",
+                headers={"Authorization": "Bearer sk-proxy-test"}) as c:
+            r = await c.post("/v1/responses", json={
+                "model": "gpt-4o-mini", "stream": False,
+                "messages": [{"role": "user", "content": "ping"}]})
+            return r
+
+    r = asyncio.run(run())
+    assert r.status_code == 200, r.text
+    d = r.json()
+    assert d["object"] == "response"
+    assert d["status"] == "completed"
+    assert d["output"][0]["content"][0]["text"] == "pong"
+    asyncio.run(engine.close())

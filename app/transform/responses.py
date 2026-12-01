@@ -30,7 +30,13 @@ def request_to_ir(body: dict, dropped: Dropped) -> dict:
     if instructions:
         messages.append({"role": "system", "content": instructions})
 
-    inp = body.get("input", [])
+    inp = body.get("input")
+    if inp is None:
+        # 兼容：部分客户端（含旧版 Playground）复用 chat 的 messages 字段调
+        # responses 端点。chat 消息形如 {role, content}，与 message item 循环
+        # 完全兼容；不兜底的话这类请求会转换出空 messages，上游报
+        # "messages must be a non-empty list"。
+        inp = body.get("messages", [])
     if isinstance(inp, str):
         messages.append({"role": "user", "content": inp})
     else:

@@ -647,8 +647,14 @@ function app(){
       const model=this.pg.model==='__custom__'?this.pg.customModel:this.pg.model;
       if(!model){ this.pg.output='错误: 请先选择或填写 model'; this.pg.running=false; return; }
       const body={endpoint:this.pg.endpoint, key:this.pg.key, model:model,
-                  stream:this.pg.stream,
-                  messages:[{role:'user', content:this.pg.prompt}]};
+                  stream:this.pg.stream};
+      if(this.pg.endpoint==='openai_responses'){
+        // /v1/responses 协议字段是 input，不是 messages——发 messages 会被
+        // 转换层视作空输入，上游报 "messages must be a non-empty list"
+        body.input=[{role:'user', content:[{type:'input_text', text:this.pg.prompt}]}];
+      } else {
+        body.messages=[{role:'user', content:this.pg.prompt}];
+      }
       if(this.pg.endpoint==='anthropic_messages') body.max_tokens=1024; // Anthropic 必填
       try{
         const r=await this.api('/api/playground',{method:'POST', body:JSON.stringify(body)});
