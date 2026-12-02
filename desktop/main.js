@@ -10,7 +10,7 @@
  * 全内嵌零依赖：不探测、不借用、不安装系统 Python，目标机器无需任何运行时。
  * 数据目录用 Electron userData，用户配置与安装位置解耦。
  */
-const { app, BrowserWindow, shell, dialog, Menu } = require("electron");
+const { app, BrowserWindow, shell, dialog, Menu, Tray, nativeImage } = require("electron");
 const { spawn, execFileSync } = require("child_process");
 const path = require("path");
 const fs = require("fs");
@@ -23,6 +23,8 @@ const ADMIN_URL = `http://127.0.0.1:${ADMIN_PORT}/`;
 let win = null;
 let pyProc = null;
 let quitting = false;
+let tray = null;
+let trayTipShown = false;
 
 // ---------- 资源路径 ----------
 function resourceRoot() {
@@ -147,7 +149,71 @@ function attachWindowHandlers() {
     shell.openExternal(url);
     return { action: "deny" };
   });
+  // 点「✕」= 隐藏到托盘，不退出应用（后端代理进程要继续服务）。
+  // quitting 标志为 true（托盘菜单/菜单退出、后端崩溃退出）时放行真正关闭。
+  win.on("close", (e) => {
+    if (!quitting && tray) {
+      e.preventDefault();
+      win.hide();
+      if (!trayTipShown) {
+        trayTipShown = true;
+        tray.displayBalloon({
+          title: "LLM Proxy 仍在运行",
+          content: `已最小化到托盘，代理端口 ${PROXY_PORT} 继续服务。\n双击托盘图标恢复窗口；托盘右键「退出」才会真正关闭。`,
+          iconType: "info",
+        });
+      }
+    }
+  });
+  win.on("minimize", () => {
+    // 任务栏最小化保持原样即可；此处仅首次提示一次托盘用法
+    if (tray && !trayTipShown) {
+      trayTipShown = true;
+      tray.displayBalloon({
+        title: "提示",
+        content: "关闭本窗口不会退出应用：将最小化到右下角托盘，代理继续服务。",
+        iconType: "info",
+      });
+    }
+  });
   win.on("closed", () => (win = null));
+}
+
+// ---------- 系统托盘（最小化到 Windows 通知区域） ----------
+function trayIconPath() {
+  // 打包后在 resources/icon-tray.png（extraResources），开发时在 desktop/build/
+  return app.isPackaged
+    ? path.join(process.resourcesPath, "icon-tray.png")
+    : path.join(__dirname, "build", "icon-tray.png");
+}
+
+function showWindow() {
+  if (!win || win.isDestroyed()) return;
+  if (win.isMinimized()) win.restore();
+  win.show();
+  win.focus();
+}
+
+function createTray() {
+  const iconPath = trayIconPath();
+  if (!fs.existsSync(iconPath)) return; // 图标缺失：保持旧行为（关窗即退出）
+  const img = nativeImage.createFromPath(iconPath);
+  tray = new Tray(img);
+  tray.setToolTip(`LLM Proxy（代理 :${PROXY_PORT} / 管理 :${ADMIN_PORT}）`);
+  const menu = Menu.buildFromTemplate([
+    { label: "显示主界面", click: showWindow },
+    { type: "separator" },
+    {
+      label: "退出",
+      click: () => {
+        quitting = true; // 放行 window.close，避免 hide 拦截挡住退出
+        app.quit();
+      },
+    },
+  ]);
+  tray.setContextMenu(menu);
+  tray.on("double-click", showWindow);
+  tray.on("click", showWindow); // 单击（Windows 默认为双击，点击事件都接）
 }
 
 function splash(linesRef) {
@@ -286,12 +352,20 @@ if (!gotLock) {
     });
     win.__booting = true;
     attachWindowHandlers();
+    createTray();
     win.loadURL(splash(["正在准备…"]));
     boot();
   });
 
-  app.on("window-all-closed", () => app.quit());
-  app.on("before-quit", killBackend);
+  // 托盘存在时窗口关闭仅隐藏，应用常驻；无托盘（图标缺失）保持旧行为
+  app.on("window-all-closed", () => {
+    if (!tray) app.quit();
+  });
+  app.on("before-quit", () => {
+    quitting = true;
+    if (tray) { tray.destroy(); tray = null; }
+    killBackend();
+  });
   app.on("will-quit", killBackend);
   process.on("exit", killBackend);
 }

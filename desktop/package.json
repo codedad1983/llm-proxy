@@ -28,7 +28,8 @@
       { "from": "../main.py", "to": "app/main.py" },
       { "from": "../app", "to": "app/app" },
       { "from": "../requirements.txt", "to": "app/requirements.txt" },
-      { "from": "python", "to": "python", "filter": ["**/*"] }
+      { "from": "python", "to": "python", "filter": ["**/*"] },
+      { "from": "build/icon-tray.png", "to": "icon-tray.png" }
     ],
     "win": {
       "target": [{ "target": "nsis", "arch": ["x64"] }],
