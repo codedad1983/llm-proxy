@@ -1,7 +1,7 @@
 {
   "name": "llm-proxy-desktop",
   "productName": "LLM Proxy Desktop",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "LLM Proxy 桌面版",
   "main": "main.js",
   "author": "codedad1983",
