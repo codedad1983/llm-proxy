@@ -212,23 +212,23 @@
           <template x-for="k in keys" :key="k.name"><option :value="k.name" x-text="k.name"></option></template>
         </select>
         <select x-model="logFilter.status" @change="loadLogs(0)" class="border rounded px-2 py-1">
-          <option value="">全部状态</option><option value="200">200</option><option value="400">4xx</option><option value="502">5xx</option>
+          <option value="">全部状态</option><option value="200">200</option><option value="4xx">4xx</option><option value="5xx">5xx</option><option value="503">503 繁忙</option><option value="502">502 上游失败</option>
         </select>
-        <button @click="loadLogs(0)" class="border rounded px-2 py-1">刷新</button>
+        <button @click="refreshLogsPage()" class="border rounded px-2 py-1" title="同时刷新调用日志与连接事件">刷新</button>
         <span class="text-xs text-gray-400" x-text="`共 ${logTotal} 条`"></span>
         <button @click="clearLogs()" class="ml-auto text-xs text-red-500">清空日志</button>
       </div>
       <table class="bg-white rounded overflow-hidden w-full table-fixed">
         <colgroup>
-          <col style="width:13%"><col style="width:8%"><col style="width:12%"><col style="width:11%">
-          <col style="width:9%"><col style="width:5%"><col style="width:6%"><col style="width:6%">
-          <col style="width:6%"><col style="width:24%">
+          <col style="width:11%"><col style="width:7%"><col style="width:9%"><col style="width:10%">
+          <col style="width:8%"><col style="width:4%"><col style="width:5%"><col style="width:5%">
+          <col style="width:5%"><col style="width:36%">
         </colgroup>
-        <thead><tr class="bg-gray-50"><th>时间</th><th>Key</th><th>端点</th><th>模型</th><th>渠道</th><th>流式</th><th>状态</th><th>耗时</th><th>tokens</th><th>轨迹/错误</th></tr></thead>
+        <thead><tr class="bg-gray-50"><th>时间 · rid</th><th>Key</th><th>端点</th><th>模型</th><th>渠道</th><th>流式</th><th>状态</th><th>耗时</th><th>tokens</th><th>轨迹 / 错误 / 会话亲和</th></tr></thead>
         <tbody>
         <template x-for="(l,i) in logs" :key="i">
           <tr>
-            <td class="text-xs whitespace-nowrap" x-text="l.ts"></td>
+            <td class="text-xs whitespace-nowrap"><div x-text="l.ts"></div><div class="text-gray-400" x-text="l.rid||'-'"></div></td>
             <td class="text-xs" x-text="l.key"></td>
             <td class="text-xs" x-text="l.endpoint"></td>
             <td class="text-xs" x-text="l.model"></td>
@@ -237,9 +237,14 @@
             <td class="text-xs"><span :class="l.status===200?'text-green-600':'text-red-500'" x-text="l.status"></span></td>
             <td class="text-xs" x-text="l.total_ms+'ms'"></td>
             <td class="text-xs" x-text="(l.usage&&l.usage.total_tokens)||0"></td>
-            <td class="text-xs w-full truncate" :title="(l.attempts||[]).map(a=>`${a.channel}:${a.outcome}${a.error?'('+a.error.slice(0,60)+')':''}`).join(' → ')">
-              <span x-text="(l.attempts||[]).map(a=>`${a.channel}:${a.outcome}${a.error?'('+a.error.slice(0,60)+')':''}`).join(' → ')"></span>
-              <span class="text-orange-500" x-show="l.dropped" x-text="' 丢弃:'+l.dropped"></span>
+            <td class="text-xs w-full" :title="logDetail(l)">
+              <!-- 错误原因优先展示：503/502 的 rl.error 现在与客户端看到的一致 -->
+              <div class="text-red-600 break-all" x-show="l.error" x-text="'✗ '+l.error"></div>
+              <div class="truncate" x-text="(l.attempts||[]).map(a=>`${a.channel}:${a.outcome}${a.error?'('+a.error.slice(0,60)+')':''}`).join(' → ') || '—'"></div>
+              <div class="text-blue-600 truncate" x-show="l.client||l.session_prev" x-text="logAffinity(l)"></div>
+              <div class="text-orange-500" x-show="l.dropped" x-text="'丢弃: '+l.dropped"></div>
+              <div class="text-purple-600" x-show="l.disconnect" x-text="l.disconnect"></div>
+              <div class="text-gray-400" x-show="l.loadcheck_skipped&&l.loadcheck_skipped.length" x-text="'探测跳过: '+l.loadcheck_skipped.join(', ')"></div>
             </td>
           </tr>
         </template>
@@ -249,6 +254,30 @@
       <div class="flex gap-2 mt-2 text-sm justify-end">
         <button @click="loadLogs(Math.max(0,logOffset-50))" class="border rounded px-2 py-1" :disabled="logOffset===0">上一页</button>
         <button @click="loadLogs(logOffset+50)" class="border rounded px-2 py-1" :disabled="logOffset+50>=logTotal">下一页</button>
+      </div>
+
+      <!-- 客户端连接/断开事件（独立日志，与请求日志通过 rid 关联） -->
+      <div class="mt-4 border rounded bg-white">
+        <button class="w-full text-left px-3 py-2 text-sm font-bold flex items-center gap-2"
+                @click="showEvents=!showEvents; if(showEvents) loadEvents()">
+          <span x-text="showEvents?'▾':'▸'"></span> 客户端连接 / 断开事件
+          <span class="ml-auto text-xs font-normal text-gray-400" x-text="`共 ${logEvents.length} 条（最新在前）`"></span>
+        </button>
+        <div x-show="showEvents" class="px-3 pb-3 max-h-56 overflow-y-auto">
+          <div class="text-xs text-gray-500 mb-1">connect=请求到达 · done=正常完成 · disconnect=客户端提前断开 · error=异常（含上游断流 / 5xx）</div>
+          <template x-for="(e,i) in logEvents" :key="i">
+            <div class="text-xs flex gap-2 py-0.5 border-b border-gray-100">
+              <span class="text-gray-400" x-text="e.ts"></span>
+              <span :class="e.type==='disconnect'||e.type==='error'?'text-red-600':'text-green-700'"
+                    x-text="e.type"></span>
+              <span class="text-gray-600" x-text="e.client"></span>
+              <span x-text="e.method+' '+e.path"></span>
+              <span class="text-blue-600" x-text="e.rid"></span>
+              <span class="text-gray-500" x-text="e.detail|| (e.status?('HTTP '+e.status+' · '+e.ms+'ms'):'')"></span>
+            </div>
+          </template>
+          <div x-show="!logEvents.length" class="text-xs text-gray-400 py-3">暂无事件</div>
+        </div>
       </div>
     </main>
 
@@ -397,6 +426,7 @@ function app(){
     lcTest:{running:false, result:null},
     logs:[], logTotal:0, logOffset:0, logDates:[],
     logFilter:{date:'', channel:'', key:'', status:''},
+    logEvents:[], showEvents:false,
     pg:{endpoint:'openai_chat', key:'', model:'', models:[], customModel:'',
        stream:true, raw:false, prompt:'', output:'', rawText:'', running:false, error:false},
     cluster:{peers:[], syncEnabled:false, result:'', busy:false,
@@ -569,6 +599,29 @@ function app(){
     copyText(t){ navigator.clipboard && navigator.clipboard.writeText(t); },
 
     // ---- 日志 ----
+    logAffinity(l){
+      const p=[];
+      if(l.client) p.push('客户端 '+l.client);
+      if(l.session_prev) p.push(`亲和 ${l.session_hit?'命中':'未命中'}`
+        +(l.session_prev_channel?'→'+l.session_prev_channel:'')
+        +` 查找键 ${l.session_prev.slice(0,8)}→${(l.session_full||'').slice(0,8)}`);
+      return p.join(' | ');
+    },
+    logDetail(l){
+      const a=(l.attempts||[]).map(x=>`${x.channel}:${x.outcome}${x.error?'('+x.error+')':''}`).join(' → ');
+      return [l.error?'错误: '+l.error:'', a, this.logAffinity(l),
+              l.dropped?'丢弃: '+l.dropped:'', l.disconnect||'',
+              l.loadcheck_skipped&&l.loadcheck_skipped.length?'探测跳过: '+l.loadcheck_skipped.join(', '):'']
+             .filter(Boolean).join('\n');
+    },
+    // 日志页只保留顶部一个刷新入口：上下两部分一起刷新
+    async refreshLogsPage(){
+      await Promise.all([this.loadLogs(0), this.loadEvents()]);
+    },
+    async loadEvents(){
+      const d=await (await this.api('/api/log-events?limit=100')).json();
+      this.logEvents=d.events;
+    },
     async loadLogs(offset){
       this.logOffset=offset;
       const q=new URLSearchParams({limit:50, offset, ...this.logFilter});
@@ -577,7 +630,7 @@ function app(){
     },
     async clearLogs(){
       if(!await this.askConfirm('确认清空全部日志文件？', {title:'清空日志', okText:'清空', danger:true})) return;
-      await this.api('/api/logs',{method:'DELETE'}); this.loadLogs(0);
+      await this.api('/api/logs',{method:'DELETE'}); this.refreshLogsPage();
     },
 
     // ---- 集群同步 ----

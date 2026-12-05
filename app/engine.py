@@ -61,6 +61,13 @@ class RequestLog:
     dropped: str = ""
     error: str = ""
     loadcheck_skips: list[str] = field(default_factory=list)
+    # 可观测性补充：客户端地址、会话亲和追踪、客户端断开原因
+    client: str = ""
+    session_prev: str = ""       # 查找键 = 上一轮链哈希
+    session_full: str = ""       # 本轮完整链哈希（下一轮的查找键）
+    session_prev_channel: str = ""  # 查找键命中的绑定渠道
+    session_hit: bool = False    # 是否命中会话粘性
+    disconnect: str = ""         # 客户端提前断开说明
 
     def to_record(self) -> dict:
         return {
@@ -71,10 +78,39 @@ class RequestLog:
             "usage": self.usage, "session": self.session_bound,
             "dropped": self.dropped, "error": self.error[:300],
             "loadcheck_skipped": self.loadcheck_skips,
+            "client": self.client,
+            "session_prev": self.session_prev,
+            "session_full": self.session_full,
+            "session_prev_channel": self.session_prev_channel,
+            "session_hit": self.session_hit,
+            "disconnect": self.disconnect,
             "attempts": [{"channel": a.channel, "ms": a.ms,
                           "outcome": a.outcome, "error": a.error[:200]}
                          for a in self.attempts],
         }
+
+
+def _error_detail(resp: Response) -> str:
+    """从错误响应体提取 error.message，供日志使用（与客户端看到的文案一致）。"""
+    try:
+        body = resp.body  # JSONResponse 有 .body
+        obj = json.loads(body) if body else {}
+        err = obj.get("error") if isinstance(obj, dict) else None
+        if isinstance(err, dict):
+            msg = err.get("message") or err.get("code") or json.dumps(err, ensure_ascii=False)
+        else:
+            msg = err or json.dumps(obj, ensure_ascii=False)
+        return str(msg)[:300]
+    except Exception:  # noqa: BLE001 日志辅助不能影响主流程
+        return f"HTTP {getattr(resp, 'status_code', '?')}"
+
+
+def _exc_text(e: BaseException) -> str:
+    """异常文案兜底：httpx 的网络异常 str(e) 经常是空串（网卡故障/连接被拒），
+    直接写日志会变成「错误: 」，至少保留异常类型名才能追因。
+    """
+    msg = str(e).strip()
+    return f"{type(e).__name__}: {msg}" if msg else type(e).__name__
 
 
 def effective_timeouts(ch: dict, settings: AppSettings) -> tuple[float, float, float]:
@@ -226,7 +262,8 @@ class ProxyEngine:
             write=30, pool=30))
         self.load_checker = LoadChecker(lambda: self.client,
                                         settings.load_check_timeout,
-                                        settings.load_check_ttl)
+                                        settings.load_check_ttl,
+                                        settings.load_check_retry_budget)
 
     async def close(self) -> None:
         await self.client.aclose()
@@ -274,9 +311,10 @@ class ProxyEngine:
         return ch
 
     # ---------- chat 主入口 ----------
-    async def proxy_chat(self, endpoint_name: str, body: dict, key_name: str) -> Response:
+    async def proxy_chat(self, endpoint_name: str, body: dict, key_name: str,
+                         client: str = "", rid: str = "") -> Response:
         endpoint = ENDPOINTS[endpoint_name]
-        rid = uuid.uuid4().hex[:12]
+        rid = rid or uuid.uuid4().hex[:12]
         ts = time.strftime("%Y-%m-%dT%H:%M:%S")
         t0 = time.time()
         dropped = Dropped()
@@ -284,7 +322,7 @@ class ProxyEngine:
         ir = endpoint.to_ir(body, dropped)
         model = ir.get("model", "")
         rl = RequestLog(rid=rid, ts=ts, key=key_name, endpoint=endpoint_name,
-                        model=model, stream=stream)
+                        model=model, stream=stream, client=client)
 
         # 未指定模型 / 模型不在任何已启用渠道的声明列表中 → 候选回退为全部渠道，
         # 继续按负载探测 + 加权轮询挑选；发给上游的 model 用渠道声明的精确模型名。
@@ -304,6 +342,11 @@ class ProxyEngine:
         full_hash = chain_hash(msgs)
         bound = self.store.session_get(prev_hash)
         sticky = self.selector.pick_by_name(bound, candidates) if bound else None
+        # 会话亲和追踪：无论命中与否都落日志，便于排查"这轮为什么换渠道/没粘住"
+        rl.session_prev = prev_hash
+        rl.session_full = full_hash
+        rl.session_prev_channel = bound or ""
+        rl.session_hit = sticky is not None
         max_retries = self.settings.max_retries
 
         tried: set[str] = set()
@@ -358,9 +401,9 @@ class ProxyEngine:
                                     JSONResponse(out, headers=self._hdrs(dropped, name)))
             except (httpx.HTTPError, UpstreamError, UpstreamStreamError) as e:
                 ms = int((time.time() - a_start) * 1000)
-                rl.attempts.append(Attempt(name, ms, "fail", str(e)[:200]))
+                rl.attempts.append(Attempt(name, ms, "fail", _exc_text(e)[:200]))
                 self.selector.on_failure(name)
-                last_err = str(e)[:300]
+                last_err = _exc_text(e)[:300]
                 if not _retryable(e):
                     break
                 continue
@@ -370,18 +413,21 @@ class ProxyEngine:
         skips = rl.loadcheck_skips
         if attempts_used == 0 and skips:
             retry_after = max(1, int(self.settings.load_check_ttl))
-            rl.error = rl.error or \
-                f"all channels busy (load check regex not matched): {', '.join(skips)}"
+            msg = f"all upstream channels are busy (load check not passed: {', '.join(skips)})"
+            # 日志里补充探测失败的明细（如正则不匹配、探测HTTP码），客户端 body 保持简洁
+            detail = f" | 探测明细: {rl.error}" if rl.error else ""
+            rl.error = msg + detail
             return self._finish(rl, dropped, JSONResponse(
-                {"error": {"message": f"all upstream channels are busy "
-                                       f"(load check not passed: {', '.join(skips)})",
+                {"error": {"message": msg,
                            "type": "proxy_error", "code": "all_channels_busy"}},
                 status_code=503,
                 headers={**self._hdrs(dropped, None),
                          "Retry-After": str(retry_after)}))
         skip_note = f" (load-check skipped: {', '.join(skips)})" if skips else ""
+        msg = f"all upstream attempts failed: {last_err}{skip_note}"
+        rl.error = rl.error or msg
         return self._finish(rl, dropped, JSONResponse(
-            {"error": {"message": f"all upstream attempts failed: {last_err}{skip_note}",
+            {"error": {"message": msg,
                        "type": "proxy_error", "code": "upstream_failed"}},
             status_code=502, headers=self._hdrs(dropped, None)))
 
@@ -415,10 +461,11 @@ class ProxyEngine:
         except (UpstreamError, UpstreamStreamError, httpx.HTTPError) as e:
             await resp.aclose()
             raise (e if isinstance(e, UpstreamError)
-                   else UpstreamError(502, f"stream error before first chunk: {e}"))
+                   else UpstreamError(502, f"stream error before first chunk: {_exc_text(e)}"))
         except Exception as e:  # noqa: BLE001 转换层 bug 也当作可重试的上游流故障
             await resp.aclose()
-            raise UpstreamError(502, f"stream transform error before first chunk: {e}")
+            raise UpstreamError(
+                502, f"stream transform error before first chunk: {_exc_text(e)}")
 
         # 首帧成功：确认渠道可用 + 会话绑定 + 记一次成功尝试
         name = ch["name"]
@@ -437,11 +484,11 @@ class ProxyEngine:
                 async for s in text_iter:
                     yield s
             except (UpstreamStreamError, httpx.HTTPError) as e:
-                err_msg = str(e)
-                yield _sse_error(endpoint.name, f"upstream stream aborted: {e}")
+                err_msg = _exc_text(e)
+                yield _sse_error(endpoint.name, f"upstream stream aborted: {err_msg}")
             except Exception as e:  # noqa: BLE001
-                err_msg = str(e)
-                yield _sse_error(endpoint.name, f"stream aborted: {e}")
+                err_msg = _exc_text(e)
+                yield _sse_error(endpoint.name, f"stream aborted: {err_msg}")
             finally:
                 await resp.aclose()
                 if err_msg:
@@ -478,16 +525,42 @@ class ProxyEngine:
     def _stream_response(self, relay, rl: RequestLog, dropped: Dropped,
                          channel: str, usage_ref: dict, t0: float) -> StreamingResponse:
         async def wrapped() -> AsyncIterator[str]:
-            async for s in relay():
-                yield s
-            rl.status = 200 if not usage_ref.get("error") else 502
-            rl.total_ms = int((time.time() - t0) * 1000)
-            u = usage_ref.get("usage")
-            if isinstance(u, dict):
-                rl.usage = u
-            rl.error = usage_ref.get("error") or ""
-            rl.dropped = dropped.header()
-            self.store.append_log_sync(rl.to_record())
+            # 客户端断开连接时 Starlette 会 aclose() 本 generator → GeneratorExit；
+            # 请求取消（客户端超时/主动 cancel）则是 CancelledError。两者都要记，
+            # 否则流中断在日志里表现为"无记录的消失请求"。
+            try:
+                try:
+                    async for s in relay():
+                        yield s
+                except (GeneratorExit, asyncio.CancelledError) as e:
+                    rl.disconnect = f"客户端提前断开: {type(e).__name__}"
+                    self.store.append_event_sync({
+                        "ts": time.strftime("%Y-%m-%dT%H:%M:%S"), "type": "disconnect",
+                        "rid": rl.rid, "client": rl.client, "method": "POST",
+                        "path": f"/v1/{rl.endpoint}", "detail": rl.disconnect,
+                    })
+                    raise  # generator 关闭语义必须保留，不能吞
+            finally:
+                rl.status = 200 if not usage_ref.get("error") else 502
+                rl.total_ms = int((time.time() - t0) * 1000)
+                u = usage_ref.get("usage")
+                if isinstance(u, dict):
+                    rl.usage = u
+                rl.error = usage_ref.get("error") or ""
+                rl.dropped = dropped.header()
+                # 首帧已经发出，状态码锁死 200；上游中途断流只能靠 SSE error 帧
+                # 告诉客户端。连接事件同样要补一条 error，否则事件面板只看到
+                # connect/done，排查时误以为上游一切正常。
+                if rl.error:
+                    self.store.append_event_sync({
+                        "ts": time.strftime("%Y-%m-%dT%H:%M:%S"), "type": "error",
+                        "rid": rl.rid, "client": rl.client, "method": "POST",
+                        "path": f"/v1/{rl.endpoint}",
+                        "detail": f"上游流中断（HTTP 200 已发出）: {rl.error[:300]}",
+                        "status": rl.status, "ms": rl.total_ms,
+                    })
+                self.store.append_log_sync(rl.to_record())
+                self._log_result(rl)
 
         return StreamingResponse(wrapped(), media_type="text/event-stream",
                                  headers={**self._hdrs(dropped, channel),
@@ -518,21 +591,39 @@ class ProxyEngine:
             h["X-Proxy-Dropped"] = d
         return h
 
+    def _log_result(self, rl: RequestLog) -> None:
+        """把请求结果打到控制台（日志页看不到的场景也能追因），非 2xx 为 WARNING。"""
+        args = (rl.rid, rl.status, rl.key, rl.endpoint, rl.model,
+                (rl.attempts[-1].channel if rl.attempts else None) or "-",
+                rl.client or "-", rl.session_hit, rl.session_prev or "-",
+                rl.error or "-")
+        fmt = ("rid=%s status=%s key=%s endpoint=%s model=%s channel=%s "
+               "client=%s sticky=%s session=%s error=%s")
+        if rl.status >= 400 or rl.disconnect:
+            log.warning(fmt, *args)
+        else:
+            log.info(fmt, *args)
+
     def _finish(self, rl: RequestLog, dropped: Dropped, resp: Response) -> Response:
         rl.status = resp.status_code
         rl.total_ms = sum(a.ms for a in rl.attempts)
         rl.dropped = dropped.header()
+        # 兜底：任何非 2xx 若分支没写 rl.error，从响应体提取与客户端一致的文案
+        if rl.status >= 400 and not rl.error:
+            rl.error = _error_detail(resp)
         self.store.append_log_sync(rl.to_record())
+        self._log_result(rl)
         return resp
 
     # ---------- embeddings ----------
-    async def proxy_embeddings(self, body: dict, key_name: str) -> Response:
-        rid = uuid.uuid4().hex[:12]
+    async def proxy_embeddings(self, body: dict, key_name: str,
+                               client: str = "", rid: str = "") -> Response:
+        rid = rid or uuid.uuid4().hex[:12]
         ts = time.strftime("%Y-%m-%dT%H:%M:%S")
         model = body.get("model", "")
         dropped = Dropped()
         rl = RequestLog(rid=rid, ts=ts, key=key_name, endpoint="embeddings",
-                        model=model, stream=False)
+                        model=model, stream=False, client=client)
         candidates = self.selector.candidates(model) if model else []
         fallback = not candidates
         if fallback:
@@ -569,15 +660,17 @@ class ProxyEngine:
                     break
         skips = rl.loadcheck_skips
         if attempts_used == 0 and skips:
+            msg = f"all upstream channels are busy (load check not passed: {', '.join(skips)})"
+            rl.error = msg + (f" | 探测明细: {rl.error}" if rl.error else "")
             return self._finish(rl, dropped, JSONResponse(
-                {"error": {"message": f"all upstream channels are busy "
-                                       f"(load check not passed: {', '.join(skips)})",
+                {"error": {"message": msg,
                            "type": "proxy_error", "code": "all_channels_busy"}},
                 status_code=503,
                 headers={"Retry-After": str(max(1, int(self.settings.load_check_ttl)))}))
+        msg = f"embeddings failed: {last_err}"
+        rl.error = rl.error or msg
         return self._finish(rl, dropped, JSONResponse(
-            {"error": {"message": f"embeddings failed: {last_err}", "type": "proxy_error"}},
-            status_code=502))
+            {"error": {"message": msg, "type": "proxy_error"}}, status_code=502))
 
     # ---------- models 聚合 ----------
     async def proxy_models(self) -> Response:

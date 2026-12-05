@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from dataclasses import replace
 from pathlib import Path
 
@@ -15,6 +16,7 @@ import pytest
 from app.admin_api import create_admin_app
 from app.config import AppSettings
 from app.engine import ProxyEngine
+from app.loadcheck import LoadChecker
 from app.ir import Dropped
 from app.selector import ChannelSelector
 from app.service_api import create_service_app
@@ -28,7 +30,7 @@ def make_settings(tmp_path: Path) -> AppSettings:
         data_dir=tmp_path / "data", admin_password="test",
         connect_timeout=5, read_timeout=15, stream_idle_timeout=10,
         max_retries=2, breaker_fail_threshold=2, breaker_cooldown=60,
-        load_check_timeout=5, load_check_ttl=10,
+        load_check_timeout=5, load_check_ttl=10, load_check_retry_budget=0,
         session_ttl=3600,
     )
 
@@ -611,6 +613,105 @@ def test_loadcheck_not_configured(tmp_clean):
     assert status == 200 and chan == "a"
     assert not any(k.endswith("/load") for k in mock.calls), "未配置则不得探测"
     asyncio.run(engine.close())
+
+
+# ============ 负载探测：连接失败重试（10 秒预算） ============
+
+LC_RETRY_CH = {"name": "lc-retry", "protocol": "openai",
+               "base_url": "http://up-lc-retry", "models": ["lc-*"],
+               "load_check": {"url": "/load", "regex": '"queue":\\s*0', "ttl": 0}}
+
+
+def make_checker(handler, budget: float, timeout: float = 5.0) -> LoadChecker:
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    checker = LoadChecker(lambda: client, timeout, 10.0, budget)
+    return checker
+
+
+# ---------- 21. 连接失败 → 预算内重试，恢复到空闲则放行 ----------
+def test_loadcheck_retry_recovers():
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls < 3:
+            raise httpx.ConnectError("refused")
+        return httpx.Response(200, text=lc_body(0))
+
+    checker = make_checker(handler, budget=2.0)
+
+    async def run():
+        return await checker.check(dict(LC_RETRY_CH))
+
+    ok, detail = asyncio.run(run())
+    assert ok is True and detail == "", (ok, detail)
+    assert calls == 3, f"应在第 3 次成功，实得 {calls} 次"
+    asyncio.run(checker.get_client().aclose())
+
+
+# ---------- 22. 持续连接失败 → 约满 10 秒才放弃，且文案带重试次数 ----------
+def test_loadcheck_retry_full_budget():
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        raise httpx.ConnectError("refused")
+
+    checker = make_checker(handler, budget=0.35)   # 缩短预算保持测试快，语义同 10 秒
+
+    async def run():
+        t0 = time.monotonic()
+        result = await checker.check(dict(LC_RETRY_CH))
+        return result, time.monotonic() - t0
+
+    (ok, detail), elapsed = asyncio.run(run())
+    assert ok is False
+    assert "probe failed" in detail and "retried" in detail, detail
+    assert calls >= 3, f"应有多次重试，实得 {calls}"
+    assert 0.35 <= elapsed < 1.5, f"应耗尽预算后返回，实得 {elapsed:.2f}s"
+    asyncio.run(checker.get_client().aclose())
+
+
+# ---------- 23. 正则不匹配（忙）不重试，立即返回 ----------
+def test_loadcheck_busy_no_retry():
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(200, text=lc_body(9))
+
+    checker = make_checker(handler, budget=10.0)
+
+    async def run():
+        return await checker.check(dict(LC_RETRY_CH))
+
+    ok, detail = asyncio.run(run())
+    assert ok is False and "regex not matched" in detail, detail
+    assert calls == 1, f"忙是明确业务结果，不应重试，实得 {calls} 次"
+    asyncio.run(checker.get_client().aclose())
+
+
+# ---------- 24. 重试预算为 0 时单次失败即返回（旧行为兼容） ----------
+def test_loadcheck_retry_disabled():
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        raise httpx.ConnectError("refused")
+
+    checker = make_checker(handler, budget=0)
+
+    async def run():
+        return await checker.check(dict(LC_RETRY_CH))
+
+    ok, detail = asyncio.run(run())
+    assert ok is False and "retried" not in detail, detail
+    assert calls == 1, f"预算 0 应只探测 1 次，实得 {calls}"
+    asyncio.run(checker.get_client().aclose())
 
 
 # ============ 渠道表单：按草稿拉取上游模型列表 ============
@@ -1327,3 +1428,223 @@ def test_responses_endpoint_with_chat_messages_body(tmp_clean):
     assert d["status"] == "completed"
     assert d["output"][0]["content"][0]["text"] == "pong"
     asyncio.run(engine.close())
+
+
+# ---------- 可观测性：错误原因 / 会话亲和 / 客户端断开 / 5xx 筛选 ----------
+def test_503_log_contains_error_reason(tmp_clean):
+    """503 必须在日志里留下与客户端一致的原因 + 探测明细，不能只有状态码。"""
+    mock = MockUpstream()
+    engine, store, sel = build_engine(tmp_clean, mock.handler)
+
+    async def run():
+        configured_store_add(store, [dict(CH_LC1)])
+        mock.load_bodies["http://up-lc1/load"] = [lc_body(5)]
+        r = await engine.proxy_chat("openai_chat", {
+            "model": "lc-gpt", "messages": [{"role": "user", "content": "hi"}]}, "t")
+        return r, store.read_logs()[0][0]
+
+    r, log = asyncio.run(run())
+    assert r.status_code == 503
+    assert log["status"] == 503
+    assert "all upstream channels are busy" in log["error"], log
+    assert "load check not passed" in log["error"], log
+    assert "探测明细" in log["error"] and "regex not matched" in log["error"], log
+    assert log.get("loadcheck_skipped") == ["lc1"], log
+    asyncio.run(engine.close())
+
+
+def test_502_log_contains_upstream_error(tmp_clean):
+    """502 上游失败也要在日志顶层 error 写出原因（此前只进 HTTP body）。"""
+    engine, store, sel = build_engine(
+        tmp_clean, lambda req: httpx.Response(500, json={"error": {"message": "boom"}}))
+
+    async def run():
+        configured_store_add(store, [dict(CH_A)])
+        r = await engine.proxy_chat("openai_chat", {
+            "model": "gpt-4o-mini", "messages": [{"role": "user", "content": "hi"}]}, "t")
+        return r, store.read_logs()[0][0]
+
+    r, log = asyncio.run(run())
+    assert r.status_code == 502
+    assert "all upstream attempts failed" in log["error"], log
+    assert "boom" in log["error"], log
+    asyncio.run(engine.close())
+
+
+def test_log_records_session_affinity_and_client(tmp_clean):
+    """会话亲和追踪：prev/full 哈希、是否命中、绑定渠道、客户端地址都要落盘。"""
+    mock = MockUpstream()
+    engine, store, sel = build_engine(tmp_clean, mock.handler)
+
+    async def run():
+        configured_store_add(store, [dict(CH_A), dict(CH_B)])
+        body = {"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "aff-test"}]}
+        await engine.proxy_chat("openai_chat", body, "t",
+                                client="127.0.0.1:5555", rid="trace-abc")
+        # 第二轮：把上一轮的 assistant 回复追加进 messages，应命中粘性绑定
+        body2 = {"model": "gpt-4o-mini", "messages": [
+            {"role": "user", "content": "aff-test"},
+            {"role": "assistant", "content": "ok"}]}
+        await engine.proxy_chat("openai_chat", body2, "t",
+                                client="127.0.0.1:5555", rid="trace-def")
+        return store.read_logs()[0]
+
+    logs = asyncio.run(run())  # 最新在前
+    first = next(l for l in logs if l["rid"] == "trace-abc")
+    second = next(l for l in logs if l["rid"] == "trace-def")
+    assert first["client"] == "127.0.0.1:5555", first
+    assert len(first["session_full"]) == 32 and first["session_prev"] == "", first
+    assert first["session_hit"] is False and first["session"] == "a", first
+    # 第二轮：上一轮链哈希非空、命中绑定、绑定渠道仍是 a
+    assert len(second["session_prev"]) == 32, second
+    assert second["session_hit"] is True, second
+    assert second["session_prev_channel"] == "a", second
+    asyncio.run(engine.close())
+
+
+def test_connection_events_recorded_via_service_port(tmp_clean):
+    """走数据面端口的请求应产生 connect/done 事件，并与请求日志同 rid 关联。"""
+    mock = MockUpstream()
+    engine, store, sel = build_engine(tmp_clean, mock.handler)
+
+    async def run():
+        configured_store_add(store, [dict(CH_A)])
+        async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(
+                    app=create_service_app(engine, store, make_settings(tmp_clean))),
+                base_url="http://data",
+                headers={"Authorization": "Bearer sk-proxy-test"}) as c:
+            r = await c.post("/v1/chat/completions", json={
+                "model": "gpt-4o-mini", "messages": [{"role": "user", "content": "hi"}]})
+        events, total = store.read_events()
+        logs, _ = store.read_logs()
+        await engine.close()
+        return r, events, total, logs
+
+    r, events, total, logs = asyncio.run(run())
+    assert r.status_code == 200
+    assert total >= 2, events
+    types = [e["type"] for e in events]
+    assert "connect" in types and "done" in types, types
+    # 事件与请求日志共享 rid（事件为最新在前，取 connect 那条）
+    conn = next(e for e in events if e["type"] == "connect")
+    assert any(l.get("rid") == conn["rid"] for l in logs), (conn, logs)
+
+
+def test_status_filter_5xx_matches_503(tmp_clean):
+    """日志筛选 5xx 必须同时命中 502 和 503（此前只匹配 502）。"""
+    store = Store(make_settings(tmp_clean).data_dir)
+    asyncio.run(store.load())
+    for st in (200, 502, 503, 400):
+        store.append_log_sync({"ts": "2026-01-01T00:00:00", "status": st, "rid": str(st)})
+    rows, total = store.read_logs(status="5xx")
+    assert total == 2 and {r["status"] for r in rows} == {502, 503}, rows
+    rows, total = store.read_logs(status="4xx")
+    assert total == 1 and rows[0]["status"] == 400, rows
+    rows, total = store.read_logs(status="503")
+    assert total == 1 and rows[0]["status"] == 503, rows
+
+
+def test_events_file_not_mixed_into_request_logs(tmp_clean):
+    """events-*.jsonl 不能被 /api/logs 读成请求日志（否则 error 字段缺失）。"""
+    store = Store(make_settings(tmp_clean).data_dir)
+    asyncio.run(store.load())
+    store.append_log_sync({"ts": "2026-01-01T00:00:00", "status": 503, "error": "busy"})
+    store.append_event_sync({"ts": "2026-01-01T00:00:00", "type": "connect", "rid": "x"})
+    rows, total = store.read_logs()
+    assert total == 1 and rows[0]["error"] == "busy" and "type" not in rows[0], rows
+    evs, n = store.read_events()
+    assert n == 1 and evs[0]["type"] == "connect", evs
+
+
+class AbortStream(httpx.AsyncByteStream):
+    """先给一帧正常 SSE，随后模拟网卡故障（异常消息为空）。"""
+
+    def __init__(self, first: bytes, exc: Exception):
+        self.first = first
+        self.exc = exc
+
+    async def __aiter__(self):
+        yield self.first
+        raise self.exc
+
+    async def aclose(self):
+        pass
+
+
+def test_stream_upstream_abort_writes_error_event(tmp_clean):
+    """首帧后上游断流必须产生 error 事件；httpx 空消息异常也要保留类型名。"""
+    engine, store, _ = build_engine(tmp_clean, MockUpstream().stream_handler)
+    first = (b"data: " + json.dumps({
+        "id": "c1", "object": "chat.completion.chunk", "model": "gpt-4o-mini",
+        "choices": [{"index": 0, "delta": {"role": "assistant", "content": "Hel"},
+                     "finish_reason": None}],
+    }).encode() + b"\n\n")
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, stream=AbortStream(first, httpx.ReadError("")),
+                              headers={"content-type": "text/event-stream"})
+
+    engine.client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+    async def run():
+        configured_store_add(store, [dict(CH_A)])
+        async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(
+                    app=create_service_app(engine, store, make_settings(tmp_clean))),
+                base_url="http://data",
+                headers={"Authorization": "Bearer sk-proxy-test"}) as c:
+            r = await c.post("/v1/chat/completions", json={
+                "model": "gpt-4o-mini", "stream": True,
+                "messages": [{"role": "user", "content": "hi"}]})
+        events, _ = store.read_events()
+        logs, _ = store.read_logs()
+        await engine.close()
+        return r, events, logs
+
+    r, events, logs = asyncio.run(run())
+    assert r.status_code == 200 and "ReadError" in r.text, r.text
+    conn = next(e for e in events if e["type"] == "connect")
+    errs = [e for e in events if e["type"] == "error" and e["rid"] == conn["rid"]]
+    assert errs, events
+    assert "ReadError" in errs[0]["detail"], errs[0]
+    row = next(l for l in logs if l["rid"] == conn["rid"])
+    assert row["status"] == 502 and "ReadError" in row["error"], row
+
+
+def test_non_2xx_writes_error_event(tmp_clean):
+    """502/503 等失败响应也要在连接事件里留下 error 原因。"""
+    mock = MockUpstream()
+    engine, store, _ = build_engine(tmp_clean, mock.handler)
+    mock.hang_urls.add("http://up-a/v1/chat/completions")
+
+    async def run():
+        configured_store_add(store, [dict(CH_A)])
+        async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(
+                    app=create_service_app(engine, store, make_settings(tmp_clean))),
+                base_url="http://data",
+                headers={"Authorization": "Bearer sk-proxy-test"}) as c:
+            r = await c.post("/v1/chat/completions", json={
+                "model": "gpt-4o-mini",
+                "messages": [{"role": "user", "content": "hi"}]})
+        events, _ = store.read_events()
+        await engine.close()
+        return r, events
+
+    r, events = asyncio.run(run())
+    assert r.status_code == 502
+    errs = [e for e in events if e["type"] == "error"]
+    assert errs and "all upstream attempts failed" in errs[0]["detail"], events
+    assert "ConnectError" in errs[0]["detail"], events
+
+
+def test_log_page_single_refresh_button():
+    """日志页只保留顶部刷新按钮，且一次点击同时刷新日志与连接事件。"""
+    html = (Path(__file__).resolve().parents[1] / "app" / "webui.html").read_text(
+        encoding="utf-8")
+    section = html.split("<!-- ============ 调用日志 ============ -->", 1)[1].split(
+        "<!-- ============ 集群同步 ============ -->", 1)[0]
+    assert section.count(">刷新</button>") == 1, section.count(">刷新</button>")
+    assert '@click="refreshLogsPage()"' in section
+    assert "Promise.all([this.loadLogs(0), this.loadEvents()])" in html

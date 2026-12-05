@@ -39,6 +39,7 @@ class AppSettings:
     # 负载探测路由
     load_check_timeout: float
     load_check_ttl: float
+    load_check_retry_budget: float  # 连接失败重试总预算（秒），0=关闭重试
     # 会话粘性表 TTL（秒）
     session_ttl: float
     # 跨实例配置同步令牌（数据面 /cluster/config 的 Bearer Token；空=禁用）
@@ -61,6 +62,7 @@ def load_settings() -> AppSettings:
         breaker_cooldown=float(_env("LLM_PROXY_BREAKER_COOLDOWN", "30")),
         load_check_timeout=float(_env("LLM_PROXY_LOAD_CHECK_TIMEOUT", "5")),
         load_check_ttl=float(_env("LLM_PROXY_LOAD_CHECK_TTL", "10")),
+        load_check_retry_budget=float(_env("LLM_PROXY_LOAD_CHECK_RETRY_BUDGET", "10")),
         session_ttl=float(_env("LLM_PROXY_SESSION_TTL", "86400")),
         cluster_sync_token=_env("LLM_PROXY_CLUSTER_SYNC_TOKEN", ""),
     )

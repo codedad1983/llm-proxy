@@ -39,6 +39,7 @@ python main.py
 | `LLM_PROXY_BREAKER_FAIL_THRESHOLD` / `LLM_PROXY_BREAKER_COOLDOWN` | 3 / 30              | 熔断阈值 / 冷却秒数               |
 | `LLM_PROXY_SESSION_TTL`                                          | 86400                | 会话粘性表 TTL（秒）              |
 | `LLM_PROXY_LOAD_CHECK_TIMEOUT` / `LLM_PROXY_LOAD_CHECK_TTL`      | 5 / 10               | 负载探测默认超时 / 缓存秒数（渠道可覆盖）    |
+| `LLM_PROXY_LOAD_CHECK_RETRY_BUDGET`                              | 10                   | 连接失败重试总预算秒数（0=关闭重试）         |
 | `LLM_PROXY_CLUSTER_SYNC_TOKEN`                                   | 空                    | 跨实例配置同步令牌；**留空则同步接口全部关闭** |
 
 ## 桌面版（Electron，Windows / Linux / macOS）
@@ -128,7 +129,8 @@ channels:
 ```
 
 - 会话粘性命中时**跳过探测**（保持期间零开销）
-- 探测不通过 = 上游「忙」：跳过该渠道、不计熔断、不消耗重试预算
+- **连接失败自动重试**：连不上/超时会在总预算内重试（默认 10 秒，`LLM_PROXY_LOAD_CHECK_RETRY_BUDGET` 可调，设 0 关闭）。单次超时自动收缩到剩余预算，退避间隔递增；重试次数与耗时写入日志明细
+- 正则不匹配 = 上游明确「忙」：**不重试**，立即跳过该渠道、不计熔断、不消耗重试预算
 - **所有候选都不匹配** → `503` + `Retry-After` 响应头，客户端 SDK 自动等待重试
 - 不配置 `load_check` 的渠道行为不变；WebUI 渠道表单可配置并「立即测试探测」
 
@@ -148,7 +150,10 @@ data/
   sessions.yaml      链式哈希会话粘性表（带 TTL）
   state.yaml         轮询指针 / 熔断状态
   logs/YYYY-MM-DD.jsonl  调用日志（追加写，可 tail/grep）
+  logs/events-YYYY-MM-DD.jsonl  连接事件（connect/done/disconnect/error，与调用日志同 rid）
 ```
+
+连接事件中的 `error` 覆盖两类失败：上游返回 5xx，以及首帧后流式响应中途断流（此时 HTTP 状态已锁定 200，失败只体现在 SSE 错误帧里）。日志页顶部「刷新」会同时刷新调用日志与连接事件。
 
 手工修改 `config.yaml` 后，下一次请求（管理面或数据面）会自动检测文件变化并重载，渠道页点「↻ 刷新」即可看到最新值。编辑过程中的非法 YAML 会被忽略并保留内存中的有效配置，修好后无需重启即自动生效。
 

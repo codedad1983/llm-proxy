@@ -303,6 +303,18 @@ def create_admin_app(settings: AppSettings, store: Store, selector: ChannelSelec
             key=q.get("key"), status=q.get("status"), since=q.get("since"))
         return {"logs": page, "total": total, "dates": store.list_log_dates()}
 
+    @app.get("/api/log-events")
+    async def get_log_events(request: Request):
+        """客户端连接/断开事件（与 /api/logs 的 rid 关联）。"""
+        r = await guard(request)
+        if r:
+            return r
+        q = request.query_params
+        page, total = store.read_events(
+            date=q.get("date"), limit=min(int(q.get("limit", 100)), 500),
+            rid=q.get("rid"))
+        return {"events": page, "total": total}
+
     @app.delete("/api/logs")
     async def clear_logs(request: Request):
         r = await guard(request)

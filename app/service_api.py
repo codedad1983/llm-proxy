@@ -4,8 +4,10 @@
 """
 from __future__ import annotations
 
+import asyncio
 import copy
 import time
+import uuid
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
@@ -21,11 +23,83 @@ def create_service_app(engine: ProxyEngine, store: Store,
     app = FastAPI(title="LLM Proxy (data plane)", docs_url=None, redoc_url=None)
     sync_token = settings.cluster_sync_token if settings else ""
 
-    # 配置热加载：手工改 config.yaml 后，代理路由下一次请求即生效
+    # 配置热加载 + 客户端连接/断开可观测性：
+    # - rid 在此生成并写入 request.state，请求日志与事件日志共用，串起一次调用
+    # - 流式中途断开由 engine 的 wrapped() 捕获（SSE body 在 middleware 返回后消费）
     @app.middleware("http")
     async def reload_config(request: Request, call_next):
         store.reload_config_if_changed()
-        return await call_next(request)
+        if request.url.path.startswith("/health"):
+            return await call_next(request)
+
+        import logging
+        elog = logging.getLogger("llm-proxy.connections")
+        rid = uuid.uuid4().hex[:12]
+        request.state.rid = rid
+        peer = (f"{request.client.host}:{request.client.port}"
+                if request.client else "-")
+        request.state.client = peer
+        ua = request.headers.get("user-agent", "")[:120]
+        t0 = time.time()
+        store.append_event_sync({
+            "ts": time.strftime("%Y-%m-%dT%H:%M:%S"), "type": "connect",
+            "rid": rid, "client": peer, "method": request.method,
+            "path": request.url.path, "user_agent": ua,
+        })
+        elog.info("rid=%s connect client=%s %s %s ua=%r",
+                  rid, peer, request.method, request.url.path, ua)
+        try:
+            resp = await call_next(request)
+        except asyncio.CancelledError:
+            store.append_event_sync({
+                "ts": time.strftime("%Y-%m-%dT%H:%M:%S"), "type": "disconnect",
+                "rid": rid, "client": peer, "method": request.method,
+                "path": request.url.path,
+                "detail": f"客户端取消请求 ({int((time.time() - t0) * 1000)}ms)",
+            })
+            elog.warning("rid=%s disconnect client=%s %s %s (cancelled, %dms)",
+                         rid, peer, request.method, request.url.path,
+                         int((time.time() - t0) * 1000))
+            raise
+        except Exception as e:  # noqa: BLE001 事件日志不能改变原有错误传播
+            store.append_event_sync({
+                "ts": time.strftime("%Y-%m-%dT%H:%M:%S"), "type": "error",
+                "rid": rid, "client": peer, "method": request.method,
+                "path": request.url.path, "detail": str(e)[:200],
+            })
+            elog.warning("rid=%s error client=%s %s: %s", rid, peer,
+                         request.url.path, str(e)[:200])
+            raise
+        # 非 2xx（502/503 等）也是一次失败：事件面板此前只有 connect/done，
+        # 看不到失败原因，必须补 error 事件，取客户端响应体里的同一句文案。
+        if resp.status_code >= 500:
+            # BaseHTTPMiddleware 会把响应包成流式，.body 不可读；直接取同 rid
+            # 的请求日志（engine 已写入与客户端一致的文案）最可靠。
+            rows, _ = store.read_logs(rid=rid, limit=1)
+            detail = ((rows[0].get("error") if rows else "")
+                      or f"HTTP {resp.status_code}")[:300]
+            store.append_event_sync({
+                "ts": time.strftime("%Y-%m-%dT%H:%M:%S"), "type": "error",
+                "rid": rid, "client": peer, "method": request.method,
+                "path": request.url.path, "status": resp.status_code,
+                "detail": detail,
+            })
+            elog.warning("rid=%s error client=%s %s status=%s: %s", rid, peer,
+                         request.url.path, resp.status_code, detail)
+        store.append_event_sync({
+            "ts": time.strftime("%Y-%m-%dT%H:%M:%S"), "type": "done",
+            "rid": rid, "client": peer, "method": request.method,
+            "path": request.url.path, "status": resp.status_code,
+            "ms": int((time.time() - t0) * 1000),
+        })
+        elog.info("rid=%s done client=%s status=%s %dms",
+                  rid, peer, resp.status_code, int((time.time() - t0) * 1000))
+        return resp
+
+    def ctx(request: Request) -> tuple[str, str]:
+        """取 middleware 注入的客户端地址与 rid（兼容测试直调）。"""
+        return (getattr(request.state, "client", "") or "",
+                getattr(request.state, "rid", "") or "")
 
     def auth(request: Request) -> tuple[str, JSONResponse | None]:
         """校验虚拟 Key，返回 (key_name, error)。"""
@@ -67,7 +141,8 @@ def create_service_app(engine: ProxyEngine, store: Store,
         if err:
             return err
         body = await request.json()
-        return await engine.proxy_chat("openai_chat", body, key_name)
+        return await engine.proxy_chat("openai_chat", body, key_name,
+                                   client=ctx(request)[0], rid=ctx(request)[1])
 
     @app.post("/v1/messages")
     async def messages(request: Request):
@@ -75,7 +150,8 @@ def create_service_app(engine: ProxyEngine, store: Store,
         if err:
             return err
         body = await request.json()
-        return await engine.proxy_chat("anthropic_messages", body, key_name)
+        return await engine.proxy_chat("anthropic_messages", body, key_name,
+                                   client=ctx(request)[0], rid=ctx(request)[1])
 
     @app.post("/v1/messages/count_tokens")
     async def count_tokens(request: Request):
@@ -90,14 +166,16 @@ def create_service_app(engine: ProxyEngine, store: Store,
         if err:
             return err
         body = await request.json()
-        return await engine.proxy_chat("openai_responses", body, key_name)
+        return await engine.proxy_chat("openai_responses", body, key_name,
+                                   client=ctx(request)[0], rid=ctx(request)[1])
 
     @app.post("/v1/embeddings")
     async def embeddings(request: Request):
         key_name, err = auth(request)
         if err:
             return err
-        return await engine.proxy_embeddings(await request.json(), key_name)
+        return await engine.proxy_embeddings(await request.json(), key_name,
+                                         client=ctx(request)[0], rid=ctx(request)[1])
 
     # ---------- 跨实例配置同步（Bearer LLM_PROXY_CLUSTER_SYNC_TOKEN） ----------
     def sync_guard(request: Request) -> JSONResponse | None:

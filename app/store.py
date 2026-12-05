@@ -237,12 +237,45 @@ class Store:
     async def append_log(self, record: dict) -> None:
         self.append_log_sync(record)
 
+    # ---------- 连接/断开事件日志（独立文件，不污染请求日志分页） ----------
+    def event_path_today(self) -> Path:
+        return self.logs_dir / f"events-{time.strftime('%Y-%m-%d')}.jsonl"
+
+    def append_event_sync(self, record: dict) -> None:
+        """同步追加一条连接/断开事件；与请求日志通过 rid 关联。"""
+        try:
+            with open(self.event_path_today(), "a", encoding="utf-8") as f:
+                f.write(json.dumps(record, ensure_ascii=False) + "\n")
+        except OSError:
+            pass  # 事件日志失败绝不影响请求处理
+
+    def read_events(self, date: str | None = None, limit: int = 200,
+                    rid: str | None = None) -> tuple[list[dict], int]:
+        """倒序读取事件日志，返回 (页, 总数)。"""
+        files = sorted(self.logs_dir.glob("events-*.jsonl"), reverse=True)
+        if date:
+            files = [f for f in files if f[7:-6] == date]  # events-YYYY-MM-DD.jsonl
+        rows: list[dict] = []
+        for f in files:
+            for line in reversed(f.read_text(encoding="utf-8").splitlines()):
+                try:
+                    r = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if rid and r.get("rid") != rid:
+                    continue
+                rows.append(r)
+        return rows[:limit], len(rows)
+
     def read_logs(self, date: str | None = None, limit: int = 200,
                   offset: int = 0, channel: str | None = None,
                   key: str | None = None, status: str | None = None,
-                  since: str | None = None) -> tuple[list[dict], int]:
+                  since: str | None = None,
+                  rid: str | None = None) -> tuple[list[dict], int]:
         """倒序读取日志（最新在前），支持过滤与分页。返回 (页, 总数)。"""
-        files = sorted(self.logs_dir.glob("*.jsonl"), reverse=True)
+        # 排除 events-*.jsonl：那是连接事件，不能混进请求日志分页
+        files = sorted((f for f in self.logs_dir.glob("*.jsonl")
+                        if not f.name.startswith("events-")), reverse=True)
         if date:
             files = [f for f in files if f.stem == date]
         rows: list[dict] = []
@@ -253,12 +286,20 @@ class Store:
                     r = json.loads(line)
                 except json.JSONDecodeError:
                     continue
+                if rid and r.get("rid") != rid:
+                    continue
                 if channel and r.get("channel") != channel:
                     continue
                 if key and r.get("key") != key:
                     continue
-                if status and str(r.get("status")) != status:
-                    continue
+                if status:
+                    code = str(r.get("status"))
+                    # 支持精确码（200/503）与前缀（4xx/5xx）
+                    if status.endswith("xx"):
+                        if not code.startswith(status[0]):
+                            continue
+                    elif code != status:
+                        continue
                 if since and r.get("ts", "") < since:
                     continue
                 rows.append(r)
@@ -270,7 +311,7 @@ class Store:
         for f in self.logs_dir.glob("*.jsonl"):
             f.unlink()
             n += 1
-        return n
+        return n  # 含 events-*.jsonl（同后缀一并清掉）
 
     def list_log_dates(self) -> list[str]:
         return sorted((f.stem for f in self.logs_dir.glob("*.jsonl")), reverse=True)
