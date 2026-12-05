@@ -111,6 +111,21 @@ def create_admin_app(settings: AppSettings, store: Store, selector: ChannelSelec
             out.append(cc)
         return {"channels": out, "defaults": store.config.get("defaults", {})}
 
+    @app.get("/api/channels/{name}/copy")
+    async def copy_channel(name: str, request: Request):
+        """复制渠道用：返回完整配置（含 api_key 原值）。
+
+        列表接口出于安全打码并移除 api_key，复制出的新渠道要沿用原 key，
+        故单独提供本端点；面板本身受管理口令保护。
+        """
+        r = await guard(request)
+        if r:
+            return r
+        for c in store.config.get("channels", []):
+            if str(c.get("name")) == name:
+                return {"channel": dict(c)}
+        return JSONResponse({"error": "渠道不存在"}, status_code=404)
+
     @app.get("/api/models")
     async def list_models(request: Request):
         """Playground 用：汇总所有启用渠道声明的精确模型名（不探测上游）。

@@ -882,7 +882,71 @@ def test_playground_models_endpoint(tmp_clean, monkeypatch):
     assert all(m["owned_by"] in ("a", "b") for m in d)
 
 
-# ---------- 26~27. YAML 数字型 name 规范化（WebUI 可按名查找/删除） ----------
+# ---------- 渠道复制：copy 端点返回完整配置（含 api_key 原值） ----------
+def test_copy_channel_endpoint_returns_full_config(tmp_clean, monkeypatch):
+    """/api/channels/{name}/copy 返回未打码的完整渠道，供复制对话框预填。"""
+    client, store = build_admin(tmp_clean, monkeypatch, MockUpstream())
+    store.config["channels"] = [
+        {"name": "src", "protocol": "openai", "base_url": "http://up-a",
+         "models": ["m1", "m2"], "weight": 3, "enabled": True,
+         "api_key": "sk-secret-1234567890",
+         "timeout": {"read_timeout": 30},
+         "load_check": {"url": "/health", "regex": '"busy":\\s*false', "ttl": 5}},
+    ]
+
+    async def run():
+        async with client:
+            listed = await client.get("/api/channels")
+            copied = await client.get("/api/channels/src/copy")
+            missing = await client.get("/api/channels/nope/copy")
+            return listed, copied, missing
+
+    listed, copied, missing = asyncio.run(run())
+    # 列表接口打码，不含明文 key
+    lc = listed.json()["channels"][0]
+    assert "api_key" not in lc and lc["api_key_masked"]
+    # copy 接口返回完整原值
+    assert copied.status_code == 200
+    ch = copied.json()["channel"]
+    assert ch["api_key"] == "sk-secret-1234567890"
+    assert ch["base_url"] == "http://up-a"
+    assert ch["models"] == ["m1", "m2"]
+    assert ch["weight"] == 3
+    assert ch["timeout"] == {"read_timeout": 30}
+    assert ch["load_check"]["url"] == "/health"
+    assert ch["load_check"]["ttl"] == 5
+    # 不存在的渠道 404
+    assert missing.status_code == 404
+
+
+# ---------- 复制后保存为新渠道：名称不冲突，POST 新增 ----------
+def test_copied_channel_saves_as_new(tmp_clean, monkeypatch):
+    """复制得到的完整配置改个名后 POST，生成独立新渠道。"""
+    client, store = build_admin(tmp_clean, monkeypatch, MockUpstream())
+    store.config["channels"] = [
+        {"name": "src", "protocol": "openai", "base_url": "http://up-a",
+         "models": ["m1"], "weight": 2, "enabled": True,
+         "api_key": "sk-abc"},
+    ]
+
+    async def run():
+        async with client:
+            copied = await client.get("/api/channels/src/copy")
+            body = dict(copied.json()["channel"])
+            body["name"] = "src-copy"
+            added = await client.post("/api/channels", json=body)
+            listed = await client.get("/api/channels")
+            return added, listed
+
+    added, listed = asyncio.run(run())
+    assert added.status_code == 200 and added.json()["ok"] is True
+    chans = {c["name"]: c for c in listed.json()["channels"]}
+    assert set(chans) == {"src", "src-copy"}
+    # 新渠道沿用了原 key 与配置
+    assert chans["src-copy"]["api_key_masked"] and "api_key" not in chans["src-copy"]
+    assert chans["src-copy"]["weight"] == 2
+
+
 
 def test_numeric_channel_name_normalized_on_load(tmp_clean):
     """"name: 111" 被 YAML 读成 int，加载后必须统一为 str。"""

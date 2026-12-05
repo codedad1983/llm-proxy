@@ -16,10 +16,21 @@
   [x-cloak]{display:none}
   /* 横向全部自适应窗口宽度 */
   main{width:100%;box-sizing:border-box}
+  /* 全站：锁定视口高度，页面不出滚动条，内容超出时在各页/各框内部滚动。
+     .fallback 根容器有 14px 上下 padding，必须清零，否则超高会顶出页面滚动条 */
+  html,body{height:100%}
+  .fit-root{height:100%;padding:0!important;box-sizing:border-box}
+  .page-fit{height:100%;display:flex;flex-direction:column;overflow:hidden}
+  .shrink0{flex-shrink:0}
+  .page-scroll{flex:1 1 0;min-height:0;overflow-y:auto}
+  .logs-scroll{flex:3 1 0;min-height:0;overflow-y:auto;overflow-x:hidden}
+  .logs-events{flex:2 1 0;min-height:0;display:flex;flex-direction:column}
+  .logs-events-list{flex:1 1 0;min-height:0;overflow-y:auto}
+  thead.sticky-th th{position:sticky;top:0;z-index:5;background:#f9fafb}
 </style>
 </head>
 <body>
-<div x-data="app()" x-init="init()" x-cloak class="fallback">
+<div x-data="app()" x-init="init()" x-cloak class="fallback fit-root">
 
   <!-- 登录 -->
   <div x-show="!authed" class="w-11/12 sm:w-1/2 lg:w-1/3 mx-auto mt-24 p-6 bg-white rounded-xl shadow space-y-3">
@@ -31,9 +42,9 @@
     <p class="text-red-500 text-sm" x-text="loginErr"></p>
   </div>
 
-  <!-- 主界面 -->
-  <div x-show="authed">
-    <header class="bg-white border-b px-5 py-3 flex items-center gap-4">
+  <!-- 主界面。所有页签锁定视口高度：页面不出滚动条，各页内容在框内滚动 -->
+  <div x-show="authed" class="page-fit">
+    <header class="bg-white border-b px-5 py-3 flex items-center gap-4 shrink0">
       <span class="font-bold">LLM Proxy</span>
       <nav class="flex gap-1 text-sm">
         <template x-for="t in tabs"><button @click="tab=t.id"
@@ -45,19 +56,21 @@
     </header>
 
     <!-- ============ 渠道管理 ============ -->
-    <main x-show="tab==='channels'" class="p-4 sm:p-5 w-full">
-      <div class="flex items-center mb-3">
+    <main x-show="tab==='channels'" class="p-4 sm:p-5 w-full flex-1 min-h-0 flex flex-col gap-3">
+      <div class="flex items-center shrink0">
         <h2 class="text-base font-bold">渠道管理</h2>
         <button @click="loadChannels()" class="ml-auto mr-2 text-sm text-gray-600 border rounded px-3 py-1.5 hover:bg-gray-50"
                 title="重新读取 config.yaml（手工改文件后点此）">↻ 刷新</button>
         <button @click="openChannelForm()" class="bg-blue-600 text-white text-sm px-3 py-1.5 rounded">+ 新增渠道</button>
       </div>
-      <table class="bg-white rounded overflow-hidden w-full table-fixed">
+      <!-- 渠道列表：自适应剩余高度，框内滚动，表头吸顶 -->
+      <div class="page-scroll bg-white rounded border">
+      <table class="w-full table-fixed">
         <colgroup>
-          <col style="width:12%"><col style="width:9%"><col style="width:24%">
-          <col style="width:25%"><col style="width:6%"><col style="width:9%"><col style="width:15%">
+          <col style="width:11%"><col style="width:8%"><col style="width:22%">
+          <col style="width:22%"><col style="width:5%"><col style="width:9%"><col style="width:23%">
         </colgroup>
-        <thead><tr class="bg-gray-50"><th>名称</th><th>协议</th><th>Base URL</th><th>模型</th><th>权重</th><th>状态</th><th>操作</th></tr></thead>
+        <thead class="sticky-th"><tr><th>名称</th><th>协议</th><th>Base URL</th><th>模型</th><th>权重</th><th>状态</th><th>操作</th></tr></thead>
         <tbody>
         <template x-for="c in channels" :key="c.name">
           <tr>
@@ -75,6 +88,7 @@
               <button class="text-xs text-blue-600" @click="testChannel(c.name)" x-text="testResults[c.name]?.testing?'测试中…':'测试'"></button>
               <button class="text-xs" @click="toggleChannel(c)" x-text="c.enabled?'停用':'启用'"></button>
               <button class="text-xs" @click="openChannelForm(c)">编辑</button>
+              <button class="text-xs text-gray-600" @click="copyChannel(c)">复制</button>
               <button class="text-xs text-red-500" @click="deleteChannel(c.name)">删除</button>
             </td>
           </tr>
@@ -82,7 +96,8 @@
         <tr x-show="!channels.length"><td colspan="7" class="text-center text-gray-400 py-6">暂无渠道，点击右上角新增</td></tr>
         </tbody>
       </table>
-      <div class="mt-2 text-xs text-gray-500 space-y-1">
+      </div><!-- /page-scroll -->
+      <div class="text-xs text-gray-500 space-y-1 shrink0 max-h-24 overflow-y-auto">
         <template x-for="(r,name) in testResults" :key="name">
           <div x-show="!r.testing" :class="r.ok?'text-green-600':'text-red-500'"
                x-text="`[测试 ${name}] ` + (r.ok ? `通过 ${r.ms}ms，发现 ${(r.models||[]).length} 个模型` : `失败 ${r.ms}ms: ${r.message||''}`)"></div>
@@ -157,24 +172,26 @@
     </main>
 
     <!-- ============ Key 管理 ============ -->
-    <main x-show="tab==='keys'" class="p-4 sm:p-5 w-full">
-      <h2 class="text-base font-bold mb-3">虚拟 Key 管理（发给团队成员的代理密钥）</h2>
-      <div class="flex gap-2 mb-3 text-sm">
+    <main x-show="tab==='keys'" class="p-4 sm:p-5 w-full flex-1 min-h-0 flex flex-col gap-3">
+      <h2 class="text-base font-bold shrink0">虚拟 Key 管理（发给团队成员的代理密钥）</h2>
+      <div class="flex gap-2 text-sm shrink0">
         <input x-model="newKeyName" placeholder="Key 名称（如 zhangsan-dev）" class="border rounded px-2 py-1.5">
         <input x-model="newKeyNote" placeholder="备注" class="border rounded px-2 py-1.5">
         <button @click="createKey()" class="bg-blue-600 text-white px-3 py-1.5 rounded">生成 Key</button>
       </div>
-      <div x-show="createdKey" class="mb-3 p-3 bg-green-50 border border-green-200 rounded text-sm break-all">
+      <div x-show="createdKey" class="p-3 bg-green-50 border border-green-200 rounded text-sm break-all shrink0">
         新 Key（仅显示一次，请立即复制）：<b x-text="createdKey"></b>
         <button class="ml-2 text-blue-600" @click="copyText(createdKey)">复制</button>
         <button class="ml-2 text-gray-500" @click="createdKey=''">关闭</button>
       </div>
-      <table class="bg-white rounded overflow-hidden w-full table-fixed">
+      <!-- Key 列表：自适应剩余高度，框内滚动，表头吸顶 -->
+      <div class="page-scroll bg-white rounded border">
+      <table class="w-full table-fixed">
         <colgroup>
           <col style="width:16%"><col style="width:22%"><col style="width:24%">
           <col style="width:10%"><col style="width:10%"><col style="width:9%"><col style="width:9%">
         </colgroup>
-        <thead><tr class="bg-gray-50"><th>名称</th><th>Key（打码）</th><th>备注</th><th>今日调用</th><th>今日 tokens</th><th>状态</th><th>操作</th></tr></thead>
+        <thead class="sticky-th"><tr><th>名称</th><th>Key（打码）</th><th>备注</th><th>今日调用</th><th>今日 tokens</th><th>状态</th><th>操作</th></tr></thead>
         <tbody>
         <template x-for="k in keys" :key="k.name">
           <tr>
@@ -193,11 +210,12 @@
         <tr x-show="!keys.length"><td colspan="7" class="text-center text-gray-400 py-6">暂无 Key</td></tr>
         </tbody>
       </table>
+      </div><!-- /page-scroll -->
     </main>
 
     <!-- ============ 调用日志 ============ -->
-    <main x-show="tab==='logs'" class="p-4 sm:p-5 w-full">
-      <div class="flex items-center gap-2 mb-3 flex-wrap text-sm">
+    <main x-show="tab==='logs'" class="p-4 sm:p-5 w-full flex-1 min-h-0 flex flex-col gap-3">
+      <div class="flex items-center gap-2 flex-wrap text-sm shrink0">
         <h2 class="text-base font-bold mr-2">调用日志</h2>
         <select x-model="logFilter.date" @change="loadLogs(0)" class="border rounded px-2 py-1">
           <option value="">全部日期</option>
@@ -218,13 +236,15 @@
         <span class="text-xs text-gray-400" x-text="`共 ${logTotal} 条`"></span>
         <button @click="clearLogs()" class="ml-auto text-xs text-red-500">清空日志</button>
       </div>
-      <table class="bg-white rounded overflow-hidden w-full table-fixed">
+      <!-- 调用日志：自适应剩余高度，超出在框内滚动，表头吸顶 -->
+      <div class="logs-scroll bg-white rounded border">
+      <table class="w-full table-fixed">
         <colgroup>
           <col style="width:11%"><col style="width:7%"><col style="width:9%"><col style="width:10%">
           <col style="width:8%"><col style="width:4%"><col style="width:5%"><col style="width:5%">
           <col style="width:5%"><col style="width:36%">
         </colgroup>
-        <thead><tr class="bg-gray-50"><th>时间 · rid</th><th>Key</th><th>端点</th><th>模型</th><th>渠道</th><th>流式</th><th>状态</th><th>耗时</th><th>tokens</th><th>轨迹 / 错误 / 会话亲和</th></tr></thead>
+        <thead class="sticky-th"><tr><th>时间 · rid</th><th>Key</th><th>端点</th><th>模型</th><th>渠道</th><th>流式</th><th>状态</th><th>耗时</th><th>tokens</th><th>轨迹 / 错误 / 会话亲和</th></tr></thead>
         <tbody>
         <template x-for="(l,i) in logs" :key="i">
           <tr>
@@ -251,19 +271,21 @@
         <tr x-show="!logs.length"><td colspan="10" class="text-center text-gray-400 py-6">暂无日志</td></tr>
         </tbody>
       </table>
-      <div class="flex gap-2 mt-2 text-sm justify-end">
+      </div><!-- /logs-scroll -->
+      <div class="flex gap-2 text-sm justify-end shrink0">
         <button @click="loadLogs(Math.max(0,logOffset-50))" class="border rounded px-2 py-1" :disabled="logOffset===0">上一页</button>
         <button @click="loadLogs(logOffset+50)" class="border rounded px-2 py-1" :disabled="logOffset+50>=logTotal">下一页</button>
       </div>
 
-      <!-- 客户端连接/断开事件（独立日志，与请求日志通过 rid 关联） -->
-      <div class="mt-4 border rounded bg-white">
-        <button class="w-full text-left px-3 py-2 text-sm font-bold flex items-center gap-2"
+      <!-- 客户端连接/断开事件（独立日志，与请求日志通过 rid 关联）。
+           展开时占据剩余高度（与调用日志 2:3 分配），列表在面板内部滚动 -->
+      <div class="border rounded bg-white" :class="showEvents ? 'logs-events' : 'shrink0'">
+        <button class="w-full text-left px-3 py-2 text-sm font-bold flex items-center gap-2 shrink0"
                 @click="showEvents=!showEvents; if(showEvents) loadEvents()">
           <span x-text="showEvents?'▾':'▸'"></span> 客户端连接 / 断开事件
           <span class="ml-auto text-xs font-normal text-gray-400" x-text="`共 ${logEvents.length} 条（最新在前）`"></span>
         </button>
-        <div x-show="showEvents" class="px-3 pb-3 max-h-56 overflow-y-auto">
+        <div x-show="showEvents" class="px-3 pb-3 logs-events-list">
           <div class="text-xs text-gray-500 mb-1">connect=请求到达 · done=正常完成 · disconnect=客户端提前断开 · error=异常（含上游断流 / 5xx）</div>
           <template x-for="(e,i) in logEvents" :key="i">
             <div class="text-xs flex gap-2 py-0.5 border-b border-gray-100">
@@ -282,8 +304,8 @@
     </main>
 
     <!-- ============ 集群同步 ============ -->
-    <main x-show="tab==='cluster'" class="p-4 sm:p-5 w-full space-y-3">
-      <div class="flex items-center flex-wrap gap-2">
+    <main x-show="tab==='cluster'" class="p-4 sm:p-5 w-full flex-1 min-h-0 flex flex-col gap-3">
+      <div class="flex items-center flex-wrap gap-2 shrink0">
         <h2 class="text-base font-bold">集群实例与配置同步</h2>
         <span class="text-xs px-2 py-1 rounded"
               :class="cluster.syncEnabled?'bg-green-100 text-green-700':'bg-red-100 text-red-600'"
@@ -294,10 +316,12 @@
                 x-text="cluster.busy?'同步中…':'推送到全部启用实例'"></button>
         <button @click="openClusterForm()" class="bg-blue-600 text-white text-sm px-3 py-1.5 rounded">+ 新增实例</button>
       </div>
-      <p class="text-xs text-gray-500">拉取 = 把选中实例的配置覆盖到本机；推送 = 把本机 config.yaml 覆盖到选中实例。替换前目标机会自动备份 config.yaml.bak。</p>
-      <table class="bg-white rounded overflow-hidden w-full table-fixed">
+      <p class="text-xs text-gray-500 shrink0">拉取 = 把选中实例的配置覆盖到本机；推送 = 把本机 config.yaml 覆盖到选中实例。替换前目标机会自动备份 config.yaml.bak。</p>
+      <!-- 实例列表：自适应剩余高度，框内滚动，表头吸顶 -->
+      <div class="page-scroll bg-white rounded border">
+      <table class="w-full table-fixed">
         <colgroup><col style="width:26%"><col style="width:26%"><col style="width:10%"><col style="width:38%"></colgroup>
-        <thead><tr class="bg-gray-50"><th>实例地址</th><th>备注</th><th>状态</th><th>操作</th></tr></thead>
+        <thead class="sticky-th"><tr><th>实例地址</th><th>备注</th><th>状态</th><th>操作</th></tr></thead>
         <tbody>
         <template x-for="p in cluster.peers" :key="p.addr">
           <tr>
@@ -318,7 +342,8 @@
         <tr x-show="!cluster.peers.length"><td colspan="4" class="text-center text-gray-400 py-4">暂无实例，点「+ 新增实例」添加</td></tr>
         </tbody>
       </table>
-      <pre class="bg-white border rounded p-3 text-xs whitespace-pre-wrap max-h-[30vh] overflow-y-auto"
+      </div><!-- /page-scroll -->
+      <pre class="bg-white border rounded p-3 text-xs whitespace-pre-wrap shrink0 flex-1 min-h-0 overflow-y-auto"
            x-text="cluster.result || '(同步结果)'"></pre>
 
       <!-- 实例表单 -->
@@ -340,9 +365,9 @@
     </main>
 
     <!-- ============ Playground ============ -->
-    <main x-show="tab==='play'" class="p-4 sm:p-5 w-full space-y-3">
-      <h2 class="text-base font-bold">在线调试 Playground（经本机服务端口走真实链路）</h2>
-      <div class="flex gap-2 flex-wrap text-sm">
+    <main x-show="tab==='play'" class="p-4 sm:p-5 w-full flex-1 min-h-0 flex flex-col gap-3">
+      <h2 class="text-base font-bold shrink0">在线调试 Playground（经本机服务端口走真实链路）</h2>
+      <div class="flex gap-2 flex-wrap text-sm shrink0">
         <select x-model="pg.endpoint" class="border rounded px-2 py-1.5">
           <option value="openai_chat">OpenAI /v1/chat/completions</option>
           <option value="anthropic_messages">Anthropic /v1/messages</option>
@@ -368,12 +393,13 @@
         <button @click="runPlayground()" :disabled="pg.running" class="bg-blue-600 text-white px-3 py-1.5 rounded"
                 x-text="pg.running?'请求中…':'发送'"></button>
       </div>
-      <textarea x-model="pg.prompt" rows="5" class="w-full border rounded p-2 text-sm"
+      <textarea x-model="pg.prompt" rows="5" class="w-full border rounded p-2 text-sm shrink0"
                 placeholder="输入一条 user 消息测试（多轮对话请从调用方 SDK 测试）"></textarea>
-      <div x-show="pg.error" class="text-sm text-red-600 font-medium border-l-4 border-red-500 bg-red-50 px-3 py-1.5 rounded-r">
+      <div x-show="pg.error" class="text-sm text-red-600 font-medium border-l-4 border-red-500 bg-red-50 px-3 py-1.5 rounded-r shrink0">
         请求返回错误，详见下方输出（已解析错误信息）
       </div>
-      <pre class="bg-white border rounded p-3 text-xs whitespace-pre-wrap max-h-[50vh] overflow-y-auto"
+      <!-- 响应输出：自适应剩余高度，框内滚动 -->
+      <pre class="bg-white border rounded p-3 text-xs whitespace-pre-wrap flex-1 min-h-0 overflow-y-auto"
            x-text="(pg.stream && pg.raw ? pg.rawText : pg.output) || '(响应输出)'"></pre>
     </main>
 
@@ -492,6 +518,24 @@ function app(){
         this.chForm.modelsStr=''; this.chForm.readTimeout='';
         this.chForm.lcUrl=''; this.chForm.lcRegex=''; this.chForm.lcTtl=''; this.chForm.lcTimeout=''; }
       this.chForm.show=true;
+    },
+    async copyChannel(c){
+      // 复制 = 复用「新增渠道」对话框，默认值为源渠道当前值（含 api_key 原值）
+      const r=await (await this.api(`/api/channels/${c.name}/copy`)).json();
+      if(!r.channel){ this.toast(r.error||'复制失败','error'); return; }
+      const src=r.channel;
+      this.openChannelForm();          // 先重置为新增态默认值
+      const names=new Set(this.channels.map(x=>x.name));
+      let name=`${src.name}-copy`;
+      let i=2; while(names.has(name)){ name=`${src.name}-copy${i}`; i++; }
+      this.chForm.f={name, protocol:src.protocol||'openai', base_url:src.base_url||'',
+                     api_key:src.api_key||'', weight:src.weight||1,
+                     enabled:src.enabled!==false};
+      this.chForm.modelsStr=(src.models||[]).join(', ');
+      this.chForm.readTimeout=(src.timeout&&src.timeout.read_timeout)||'';
+      const lc=src.load_check||{};
+      this.chForm.lcUrl=lc.url||''; this.chForm.lcRegex=lc.regex||'';
+      this.chForm.lcTtl=lc.ttl??''; this.chForm.lcTimeout=lc.timeout??'';
     },
     clearFetchedModels(){
       this.chForm.modelFetch={running:false, ok:false, models:[], selected:'', message:''};

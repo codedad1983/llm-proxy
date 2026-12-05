@@ -52,7 +52,7 @@ python main.py
 - 运行时**只使用安装包内嵌的 Python**：不探测系统 Python、不借用 `PATH`、不执行 `pip install`，目标机器无需安装 Python 或任何依赖，双击即用
 - 内嵌 Python 缺失、无法运行或依赖不全时直接弹窗提示「安装包不完整，请重新安装」，**不做任何回退**
 - 构建脚本内置依赖校验（内嵌 Python 能 `import fastapi/uvicorn/httpx/yaml` 才产出安装包），产物必定自带全部依赖
-- 数据目录在系统用户数据目录（如 `%APPDATA%/llm-proxy-desktop/data`），与应用安装位置解耦
+- 数据目录在系统用户数据目录（如 `%APPDATA%/LLM Proxy Desktop/data`），与应用安装位置解耦
 - 端口占用、后端异常退出都有对话框提示；单实例锁防止重复启动
 
 构建三平台安装包（产物在 `desktop/dist-electron/`）。国内网络建议先设置镜像环境变量加速 npm / electron / electron-builder 二进制下载：
@@ -76,8 +76,7 @@ Windows 产物命名与安装行为：
 
 - 主程序：`llm-proxy-desktop.exe`
 - 安装包：`llm-proxy-desktop-setup-<version>.exe`
-- 安装向导为**引导式**（非一键）：会提示选择安装目标目录，默认 `%ProgramFiles%\LLM-Proxy-Desktop`（per-machine 安装，需管理员权限，自动 UAC 提权）
-- 项目不提供 `.npmrc`，镜像源完全由上方环境变量控制；不设则走 npm / GitHub 官方源
+- 安装向导为**引导式**（非一键）：会提示选择安装目标目录，默认 `%ProgramFiles%\LLM Proxy Desktop`（需管理员权限，自动 UAC 提权）
 
 推 `v*` 标签或手动触发 GitHub Actions（`.github/workflows/desktop-build.yml`）可在 CI 上产出 Windows NSIS 安装器、Linux AppImage/deb、macOS DMG。
 
