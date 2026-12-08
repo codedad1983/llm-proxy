@@ -1566,6 +1566,92 @@ def test_log_records_session_affinity_and_client(tmp_clean):
     asyncio.run(engine.close())
 
 
+def test_affinity_backtrack_after_tool_calls(tmp_clean):
+    """工具调用轮：客户端在 assistant(tool_calls)+tool 结果后追加新消息，
+    上一轮查找键与预测不符，应由前缀回溯命中绑定渠道。"""
+    mock = MockUpstream()
+    engine, store, sel = build_engine(tmp_clean, mock.handler)
+
+    async def run():
+        configured_store_add(store, [dict(CH_A), dict(CH_B)])
+        base = [{"role": "user", "content": "tool-aff"}]
+        await engine.proxy_chat("openai_chat",
+                                {"model": "gpt-4o-mini", "messages": base}, "t",
+                                client="c", rid="bt-r1")
+        # 第二轮（工具轮）：客户端把 assistant 的 tool_calls 回复和 tool 结果都追加进来
+        msgs2 = base + [
+            {"role": "assistant", "content": None,
+             "tool_calls": [{"id": "tc1", "type": "function",
+                             "function": {"name": "lookup", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "tc1", "content": "result-1"},
+        ]
+        await engine.proxy_chat("openai_chat",
+                                {"model": "gpt-4o-mini", "messages": msgs2}, "t",
+                                client="c", rid="bt-r2")
+        # 第三轮：tool 结果后用户追加新问题 → 查找键覆盖了 tool 轮的消息，
+        # 直接查上一轮键必然失配；回溯到 tool 轮之前的前缀才命中
+        msgs3 = msgs2 + [
+            {"role": "assistant", "content": "done"},
+            {"role": "user", "content": "next question"},
+        ]
+        r3 = await engine.proxy_chat("openai_chat",
+                                     {"model": "gpt-4o-mini", "messages": msgs3}, "t",
+                                     client="c", rid="bt-r3")
+        return r3.headers.get("x-proxy-channel")
+
+    chan = asyncio.run(run())
+    assert chan == "a", f"回溯应粘住第 1 轮绑定的渠道 a，实得 {chan}"
+    logs, _ = store.read_logs()
+    r2 = next(l for l in logs if l["rid"] == "bt-r2")
+    r3 = next(l for l in logs if l["rid"] == "bt-r3")
+    # 工具轮本身 prev 查找键（tool_calls 回复内容未经预测）未命中，
+    # 但回溯层级仍应命中 tool_calls 之前的前缀（第 1 轮 full_hash）
+    assert r2["session_hit"] is True and r2["session_backtrack"] == 1, r2
+    # 第 3 轮：工具轮的 full_hash 已绑定，回溯 1 层即命中
+    assert r3["session_hit"] is True and r3["session_backtrack"] == 1, r3
+    asyncio.run(engine.close())
+
+
+def test_affinity_survives_stream_truncation(tmp_clean):
+    """流式断流（回复未被完整重建）后，下一轮仍应命中亲和——
+    新方案在首帧成功即绑定，不依赖流结束后对 assistant 消息的重建。"""
+    mock = MockUpstream()
+
+    def dispatch(request):
+        body = json.loads(request.content) if request.content else {}
+        if body.get("stream"):
+            return mock.stream_handler(request)
+        return mock.handler(request)
+
+    engine, store, sel = build_engine(tmp_clean, dispatch)
+
+    async def run():
+        configured_store_add(store, [dict(CH_A)])
+        from fastapi.responses import StreamingResponse
+        base = [{"role": "user", "content": "trunc-aff"}]
+        r1 = await engine.proxy_chat("openai_chat",
+                                     {"model": "gpt-4o-mini", "stream": True,
+                                      "messages": base}, "t", client="c", rid="tr-r1")
+        assert isinstance(r1, StreamingResponse)
+        _ = b"".join([c.encode() if isinstance(c, str) else c
+                      async for c in r1.body_iterator])
+        # 下一轮：客户端追加了（可能被截断/改写的）assistant 回复
+        msgs2 = base + [{"role": "assistant", "content": "Hel...（截断）"},
+                        {"role": "user", "content": "go on"}]
+        r2 = await engine.proxy_chat("openai_chat",
+                                     {"model": "gpt-4o-mini", "messages": msgs2}, "t",
+                                     client="c", rid="tr-r2")
+        return r2.headers.get("x-proxy-channel")
+
+    chan = asyncio.run(run())
+    assert chan == "a", chan
+    logs, _ = store.read_logs()
+    r2 = next(l for l in logs if l["rid"] == "tr-r2")
+    # prev 查找键（含截断改写后的回复）查不到 → 回溯 1 层命中第 1 轮 full_hash
+    assert r2["session_hit"] is True and r2["session_backtrack"] == 1, r2
+    asyncio.run(engine.close())
+
+
 def test_connection_events_recorded_via_service_port(tmp_clean):
     """走数据面端口的请求应产生 connect/done 事件，并与请求日志同 rid 关联。"""
     mock = MockUpstream()

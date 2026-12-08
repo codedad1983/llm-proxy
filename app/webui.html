@@ -646,9 +646,10 @@ function app(){
     logAffinity(l){
       const p=[];
       if(l.client) p.push('客户端 '+l.client);
-      if(l.session_prev) p.push(`亲和 ${l.session_hit?'命中':'未命中'}`
+      if(l.session_full) p.push(`亲和 ${l.session_hit?'命中':'未命中'}`
         +(l.session_prev_channel?'→'+l.session_prev_channel:'')
-        +` 查找键 ${l.session_prev.slice(0,8)}→${(l.session_full||'').slice(0,8)}`);
+        +(l.session_backtrack?` 回溯${l.session_backtrack}层`:'')
+        +` 链哈希 ${(l.session_prev||'').slice(0,8)}→${(l.session_full||'').slice(0,8)}`);
       return p.join(' | ');
     },
     logDetail(l){

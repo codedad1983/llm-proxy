@@ -136,7 +136,7 @@ channels:
 ## 测试
 
 ```bash
-python -m pytest tests/ -v          # 46 项端到端：负载/重试/熔断/会话粘性/协议转换/流式/负载探测/模型兜底/热加载/集群同步/环境变量前缀/Playground
+python -m pytest tests/ -v          # 65 项端到端：负载/重试/熔断/会话粘性/协议转换/流式/负载探测/模型兜底/热加载/集群同步/环境变量前缀/Playground
 python tools/mock_upstream.py 9099  # 起一个 mock 上游做手工联调（含 /load 探测端点）
 ```
 
@@ -146,7 +146,9 @@ python tools/mock_upstream.py 9099  # 起一个 mock 上游做手工联调（含
 data/
   config.yaml        渠道 / 虚拟 Key / 全局默认 / 集群实例列表（WebUI 写回，原子替换；手工编辑自动热加载，无需重启）
   config.yaml.bak    同步覆盖前的配置备份（可人工回滚）
-  sessions.yaml      链式哈希会话粘性表（带 TTL）
+  sessions.yaml      链式哈希会话粘性表（带 TTL）。每轮只绑定本轮完整链哈希；
+                     下一轮直接查找失败时按前缀逐级回溯（容忍 Agent 工具调用的
+                     tool_calls/tool 消息、断流或客户端改写历史），命中即沿用渠道
   state.yaml         轮询指针 / 熔断状态
   logs/YYYY-MM-DD.jsonl  调用日志（追加写，可 tail/grep）
   logs/events-YYYY-MM-DD.jsonl  连接事件（connect/done/disconnect/error，与调用日志同 rid）

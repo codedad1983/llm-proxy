@@ -63,10 +63,11 @@ class RequestLog:
     loadcheck_skips: list[str] = field(default_factory=list)
     # 可观测性补充：客户端地址、会话亲和追踪、客户端断开原因
     client: str = ""
-    session_prev: str = ""       # 查找键 = 上一轮链哈希
-    session_full: str = ""       # 本轮完整链哈希（下一轮的查找键）
-    session_prev_channel: str = ""  # 查找键命中的绑定渠道
+    session_prev: str = ""       # 上一轮链哈希（本轮直接查找键）
+    session_full: str = ""       # 本轮完整链哈希（绑定到当前渠道）
+    session_prev_channel: str = ""  # 前缀回溯命中的绑定渠道
     session_hit: bool = False    # 是否命中会话粘性
+    session_backtrack: int = 0   # 命中前实际回溯的层级数
     disconnect: str = ""         # 客户端提前断开说明
 
     def to_record(self) -> dict:
@@ -83,6 +84,7 @@ class RequestLog:
             "session_full": self.session_full,
             "session_prev_channel": self.session_prev_channel,
             "session_hit": self.session_hit,
+            "session_backtrack": self.session_backtrack,
             "disconnect": self.disconnect,
             "attempts": [{"channel": a.channel, "ms": a.ms,
                           "outcome": a.outcome, "error": a.error[:200]}
@@ -124,107 +126,19 @@ def _serialize_content(content) -> str:
     return content if isinstance(content, str) else dumps(content)
 
 
-def chain_hash(messages: list[dict]) -> str:
-    """链式会话哈希：h_i = H(h_{i-1} | role_i | content_i)，迭代实现防深递归。"""
-    h = ""
+# 会话亲和前缀回溯的最大回退轮数（客户端追加 tool_calls + tool 结果时，
+# 一轮可能新增多条消息；超过该上限视为会话已断裂，走负载探测重新选渠道）
+AFFINITY_MAX_BACKTRACK = 64
+
+
+def chain_hashes(messages: list[dict]) -> list[str]:
+    """一次遍历得到全部前缀哈希 [h_0, h_1, ..., h_n]（h_0=""，h_n 即整链哈希）。"""
+    hs = [""]
     for m in messages:
-        h = hashlib.sha256(
-            f"{h}|{m.get('role', '')}|{_serialize_content(m.get('content'))}"
-            .encode("utf-8")).hexdigest()[:32]
-    return h
-
-
-def next_chain_key(full_hash: str, assistant_msg: dict) -> str:
-    """预测下一轮的链哈希：H(full_hash | assistant | 回复内容)。"""
-    return hashlib.sha256(
-        f"{full_hash}|assistant|{_serialize_content(assistant_msg.get('content'))}"
-        .encode("utf-8")).hexdigest()[:32]
-
-
-def _assistant_ir_msg(ir_resp: dict) -> dict:
-    """从 IR 非流式响应提取 assistant 消息（客户端下一轮会原样追加它）。"""
-    choice = (ir_resp.get("choices") or [{}])[0]
-    msg = choice.get("message") or {}
-    out: dict = {"role": "assistant", "content": msg.get("content")}
-    if msg.get("tool_calls"):
-        out["tool_calls"] = msg["tool_calls"]
-    return out
-
-
-class _StreamAssistantAccum:
-    """流式 relay 中增量重建本轮 assistant 消息，用于预测下一轮会话键。"""
-
-    def __init__(self) -> None:
-        self.text = ""
-        self.tools: dict[int, dict] = {}
-        self.any = False
-
-    def feed(self, evt: dict) -> None:
-        choices = (evt.get("chunk") or {}).get("choices") or []
-        if not choices:
-            return
-        d = choices[0].get("delta") or {}
-        if d.get("content"):
-            self.text += d["content"]
-            self.any = True
-        for tc in d.get("tool_calls") or []:
-            self.any = True
-            slot = self.tools.setdefault(tc.get("index", 0),
-                                         {"id": "", "name": "", "arguments": ""})
-            if tc.get("id"):
-                slot["id"] = tc["id"]
-            fn = tc.get("function") or {}
-            if fn.get("name"):
-                slot["name"] = fn["name"]
-            if fn.get("arguments"):
-                slot["arguments"] += fn["arguments"]
-
-    def to_msg(self) -> dict | None:
-        if not self.any:
-            return None
-        msg: dict = {"role": "assistant",
-                     "content": self.text if self.text else None}
-        if self.tools:
-            msg["tool_calls"] = [
-                {"id": t["id"], "type": "function",
-                 "function": {"name": t["name"], "arguments": t["arguments"]}}
-                for _, t in sorted(self.tools.items())]
-        return msg
-
-
-def _extract_stream_text(endpoint_name: str, sse_text: str, acc: dict) -> None:
-    """从 SSE 文本行增量提取本轮 assistant 回复（用于预测下一轮会话键）。"""
-    for line in sse_text.splitlines():
-        if not line.startswith("data: "):
-            continue
-        payload = line[6:].strip()
-        if payload == "[DONE]":
-            continue
-        try:
-            obj = json.loads(payload)
-        except json.JSONDecodeError:
-            continue
-        choices = obj.get("choices") or []
-        if choices and isinstance(choices[0].get("delta"), dict):
-            d = choices[0]["delta"]
-            if d.get("content"):
-                acc["text"] += d["content"]
-            if d.get("tool_calls"):
-                acc["tools"] = True
-            continue
-        if obj.get("type") == "content_block_delta":
-            d = obj.get("delta", {})
-            if d.get("type") == "text_delta":
-                acc["text"] += d.get("text", "")
-            if d.get("type") == "input_json_delta":
-                acc["tools"] = True
-            continue
-        if obj.get("type") == "content_block_start" \
-                and (obj.get("content_block") or {}).get("type") == "tool_use":
-            acc["tools"] = True
-            continue
-        if obj.get("type") == "response.output_text.delta":
-            acc["text"] += obj.get("delta", "")
+        hs.append(hashlib.sha256(
+            f"{hs[-1]}|{m.get('role', '')}|{_serialize_content(m.get('content'))}"
+            .encode("utf-8")).hexdigest()[:32])
+    return hs
 
 
 def _retryable(e: Exception) -> bool:
@@ -244,12 +158,6 @@ def _sse_error(endpoint_name: str, message: str) -> str:
              "response": {"status": "failed", "error": {"message": message}}}) + "\n\n")
     return f"data: {dumps({'error': {'message': message}})}\n\ndata: [DONE]\n\n"
 
-
-def _assistant_ir_msg(ir_resp: dict) -> dict:
-    """从 IR 响应提取 assistant 消息（客户端下一轮会追加它，用于预测下一轮会话键）。"""
-    choice = (ir_resp.get("choices") or [{}])[0]
-    msg = choice.get("message") or {}
-    return {"role": "assistant", "content": msg.get("content") or ""}
 
 
 class ProxyEngine:
@@ -335,18 +243,28 @@ class ProxyEngine:
                 {"error": {"message": "no enabled channel available",
                            "type": "proxy_error", "code": "no_channel"}}, status_code=404))
 
-        # 会话粘性：查找键 = 上一轮链哈希；绑定键 = 本轮完整链哈希
-        # （下一轮的「上一轮哈希」即等于本轮完整哈希，实现链式粘附）
+        # 会话粘性（前缀回溯）：每轮只绑定本轮完整链哈希 full_hash；下一轮从
+        # h_{n-1} 起逐级去掉尾部消息（assistant 回复 / tool_calls / tool 结果 /
+        # 客户端改写）查表，任一前缀命中即沿用其绑定渠道。正常对话轮客户端
+        # 追加 [assistant 回复, user 新问题]，回溯到上一轮 full_hash 即命中。
         msgs = ir.get("messages", [])
-        prev_hash = chain_hash(msgs[:-1])
-        full_hash = chain_hash(msgs)
-        bound = self.store.session_get(prev_hash)
+        hs = chain_hashes(msgs)
+        full_hash = hs[-1]
+        bound, bound_depth = "", len(msgs)
+        for d in range(len(msgs) - 1, max(0, len(msgs) - 1 - AFFINITY_MAX_BACKTRACK), -1):
+            h = hs[d]
+            got = self.store.session_get(h)
+            if got:
+                bound, bound_depth = got, d
+                break
         sticky = self.selector.pick_by_name(bound, candidates) if bound else None
         # 会话亲和追踪：无论命中与否都落日志，便于排查"这轮为什么换渠道/没粘住"
-        rl.session_prev = prev_hash
+        rl.session_prev = hs[len(msgs) - 1] if msgs else ""
         rl.session_full = full_hash
-        rl.session_prev_channel = bound or ""
+        rl.session_prev_channel = bound
         rl.session_hit = sticky is not None
+        if bound and bound_depth != len(msgs) - 1:
+            rl.session_backtrack = len(msgs) - 1 - bound_depth
         max_retries = self.settings.max_retries
 
         tried: set[str] = set()
@@ -390,10 +308,8 @@ class ProxyEngine:
                 ir_resp = data if passthrough else adapter.parse_chat_response(data)
                 rl.attempts.append(Attempt(name, int((time.time() - a_start) * 1000), "ok"))
                 self.selector.on_success(name)
-                # 绑定本轮 + 预测下一轮查找键（客户端会把 assistant 回复追加进 messages）
+                # 绑定本轮完整链哈希；下一轮由前缀回溯命中它，无需预测
                 self._bind_session(full_hash, name)
-                self._bind_session(
-                    next_chain_key(full_hash, _assistant_ir_msg(ir_resp)), name)
                 rl.session_bound = name
                 rl.usage = ir_resp.get("usage") or {}
                 out = ir_resp if passthrough else endpoint.response_from_ir(ir_resp, dropped)
@@ -439,14 +355,11 @@ class ProxyEngine:
         a_start = time.time()
         resp = await self._open_stream(ch, spec)
         usage_ref: dict = {}
-        accum = _StreamAssistantAccum()
 
         if passthrough:
-            raw_iter = adapter.raw_stream(resp, usage_ref)
-            text_iter = self._tap_sse_text(raw_iter, accum)
+            text_iter = adapter.raw_stream(resp, usage_ref)
         else:
-            events = self._tap_events(
-                self._capture_usage(adapter.stream_to_ir(resp), usage_ref), accum)
+            events = self._capture_usage(adapter.stream_to_ir(resp), usage_ref)
             text_iter = endpoint.stream_from_ir(events, model, dropped)
 
         # 拉取首帧：首字节前失败的最后重试窗口（异常向上抛，resp 已关闭）
@@ -473,6 +386,8 @@ class ProxyEngine:
         self.selector.on_success(name)
         rl.session_bound = name
         full_hash = rl.__dict__.get("_sh")
+        # 首帧成功即绑定本轮完整链哈希；下一轮由前缀回溯命中它，
+        # 不依赖回复内容重建（断流/工具轮也能粘住渠道）
         if full_hash:
             self._bind_session(full_hash, name)
 
@@ -493,34 +408,8 @@ class ProxyEngine:
                 await resp.aclose()
                 if err_msg:
                     usage_ref["error"] = err_msg
-                # 流正常结束：预测下一轮查找键并绑定
-                if full_hash and not err_msg:
-                    msg = accum.to_msg()
-                    if msg is not None:
-                        self._bind_session(next_chain_key(full_hash, msg), name)
 
         return self._stream_response(relay, rl, dropped, name, usage_ref, t0)
-
-    async def _tap_events(self, events, accum: _StreamAssistantAccum):
-        async for evt in events:
-            if evt.get("_ir_type") == "delta":
-                accum.feed(evt)
-            yield evt
-
-    async def _tap_sse_text(self, raw_iter, accum: _StreamAssistantAccum):
-        async for s in raw_iter:
-            for line in s.splitlines():
-                if line.startswith("data: "):
-                    payload = line[6:].strip()
-                    if payload and payload != "[DONE]":
-                        try:
-                            obj = json.loads(payload)
-                            choices = obj.get("choices") or []
-                            if choices:
-                                accum.feed({"chunk": {"choices": choices}})
-                        except json.JSONDecodeError:
-                            pass
-            yield s
 
     def _stream_response(self, relay, rl: RequestLog, dropped: Dropped,
                          channel: str, usage_ref: dict, t0: float) -> StreamingResponse:
