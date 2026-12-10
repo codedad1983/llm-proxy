@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import re
 import time
 import uuid
 
@@ -74,10 +75,17 @@ def create_service_app(engine: ProxyEngine, store: Store,
         # 看不到失败原因，必须补 error 事件，取客户端响应体里的同一句文案。
         if resp.status_code >= 500:
             # BaseHTTPMiddleware 会把响应包成流式，.body 不可读；直接取同 rid
-            # 的请求日志（engine 已写入与客户端一致的文案）最可靠。
+            # 的请求日志。必须只用 client_error（客户端实际看到的文案）：
+            # 顶层 error 可能含「| 探测明细: …」等内部排障信息，连接事件
+            # 面板不应暴露负载探测过程。
             rows, _ = store.read_logs(rid=rid, limit=1)
-            detail = ((rows[0].get("error") if rows else "")
+            row = rows[0] if rows else {}
+            detail = (row.get("client_error")
+                      or (row.get("error") or "").split(" | 探测明细:", 1)[0]
                       or f"HTTP {resp.status_code}")[:300]
+            # 即使日志来自旧版本，也把事件面板里的探测附注剥掉
+            detail = re.sub(r"\s*\(load-check skipped: [^)]*\)", "", detail)
+            detail = re.sub(r"\s*\(load check not passed: [^)]*\)", "", detail)
             store.append_event_sync({
                 "ts": time.strftime("%Y-%m-%dT%H:%M:%S"), "type": "error",
                 "rid": rid, "client": peer, "method": request.method,

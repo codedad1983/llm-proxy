@@ -325,9 +325,10 @@ def create_admin_app(settings: AppSettings, store: Store, selector: ChannelSelec
         if r:
             return r
         q = request.query_params
+        kind = q.get("kind", "client")
         page, total = store.read_events(
             date=q.get("date"), limit=min(int(q.get("limit", 100)), 500),
-            rid=q.get("rid"))
+            rid=q.get("rid"), kind=kind)
         return {"events": page, "total": total}
 
     @app.delete("/api/logs")

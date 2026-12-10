@@ -19,7 +19,8 @@ from urllib.parse import quote
 import httpx
 
 from ..ir import Dropped, b64_to_data_url, data_url_to_parts, dumps, is_data_url, safe_json
-from .base import RequestSpec, UpstreamAdapter, join_url, sse_json_lines, strip_ir_keys
+from .base import (STREAM_COMPLETE_KEY, RequestSpec, UpstreamAdapter, join_url,
+                   sse_json_lines, strip_ir_keys)
 
 
 def _ir_to_gemini(ir: dict, dropped: Dropped) -> dict:
@@ -193,7 +194,8 @@ class GeminiAdapter(UpstreamAdapter):
     async def stream_to_ir(self, resp: httpx.Response) -> AsyncIterator[dict]:
         finish_reason = None
         usage = None
-        async for data in sse_json_lines(resp):
+        signals: dict = {}
+        async for data in sse_json_lines(resp, signals):
             ir = self._gemini_to_ir(data, stream=True)
             choice = ir["choices"][0]
             delta: dict = {}
@@ -216,7 +218,8 @@ class GeminiAdapter(UpstreamAdapter):
                                           "finish_reason": choice.get("finish_reason")}]},
                    "usage": ir["usage"]}
             usage = ir["usage"]
-        yield {"_ir_type": "done", "finish_reason": finish_reason, "usage": usage}
+        yield {"_ir_type": "done", "finish_reason": finish_reason, "usage": usage,
+               "_stream_complete": bool(signals.get(STREAM_COMPLETE_KEY))}
 
     def supports_embeddings(self) -> bool:
         return True

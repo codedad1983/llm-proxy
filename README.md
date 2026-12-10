@@ -28,19 +28,21 @@ python main.py
 
 所有环境变量统一使用 `LLM_PROXY_` 前缀：
 
-| 变量                                                               | 默认                   | 说明                        |
-| ---------------------------------------------------------------- | -------------------- | ------------------------- |
-| `LLM_PROXY_HOST` / `LLM_PROXY_PORT`                              | `0.0.0.0` / `8000`   | 数据面绑定                     |
-| `LLM_PROXY_ADMIN_HOST` / `LLM_PROXY_ADMIN_PORT`                  | `127.0.0.1` / `8500` | 管理面绑定                     |
-| `LLM_PROXY_ADMIN_PASSWORD`                                       | 空                    | 管理口令；为空则仅靠本机绑定保护          |
-| `LLM_PROXY_DATA_DIR`                                             | `./data`             | 配置/会话/日志目录                |
-| `LLM_PROXY_CONNECT_TIMEOUT` / `LLM_PROXY_READ_TIMEOUT` / `LLM_PROXY_STREAM_IDLE_TIMEOUT` | 10 / 120 / 180 | 全局超时（秒），渠道可覆盖 |
-| `LLM_PROXY_MAX_RETRIES`                                          | 2                    | 首字节前额外重试次数                |
-| `LLM_PROXY_BREAKER_FAIL_THRESHOLD` / `LLM_PROXY_BREAKER_COOLDOWN` | 3 / 30              | 熔断阈值 / 冷却秒数               |
-| `LLM_PROXY_SESSION_TTL`                                          | 86400                | 会话粘性表 TTL（秒）              |
-| `LLM_PROXY_LOAD_CHECK_TIMEOUT` / `LLM_PROXY_LOAD_CHECK_TTL`      | 5 / 10               | 负载探测默认超时 / 缓存秒数（渠道可覆盖）    |
-| `LLM_PROXY_LOAD_CHECK_RETRY_BUDGET`                              | 10                   | 连接失败重试总预算秒数（0=关闭重试）         |
-| `LLM_PROXY_CLUSTER_SYNC_TOKEN`                                   | 空                    | 跨实例配置同步令牌；**留空则同步接口全部关闭** |
+| 变量                                                                                                    | 默认                   | 说明                        |
+| ----------------------------------------------------------------------------------------------------- | -------------------- | ------------------------- |
+| `LLM_PROXY_HOST` / `LLM_PROXY_PORT`                                                                   | `0.0.0.0` / `8000`   | 数据面绑定                     |
+| `LLM_PROXY_ADMIN_HOST` / `LLM_PROXY_ADMIN_PORT`                                                       | `127.0.0.1` / `8500` | 管理面绑定                     |
+| `LLM_PROXY_ADMIN_PASSWORD`                                                                            | 空                    | 管理口令；为空则仅靠本机绑定保护          |
+| `LLM_PROXY_DATA_DIR`                                                                                  | `./data`             | 配置/会话/日志目录                |
+| `LLM_PROXY_CONNECT_TIMEOUT` / `LLM_PROXY_READ_TIMEOUT` / `LLM_PROXY_STREAM_IDLE_TIMEOUT`              | 10 / 120 / 180       | 全局超时（秒），渠道可覆盖             |
+| `LLM_PROXY_MAX_RETRIES`                                                                               | 2                    | 首字节前额外重试次数                |
+| `LLM_PROXY_BREAKER_FAIL_THRESHOLD` / `LLM_PROXY_BREAKER_COOLDOWN`                                     | 3 / 30               | 熔断阈值 / 冷却秒数               |
+| `LLM_PROXY_SESSION_TTL`                                                                               | 86400                | 会话粘性表 TTL（秒）              |
+| `LLM_PROXY_LOAD_CHECK_TIMEOUT` / `LLM_PROXY_LOAD_CHECK_TTL`                                           | 5 / 10               | 负载探测默认超时 / 缓存秒数（渠道可覆盖）    |
+| `LLM_PROXY_LOAD_CHECK_RETRY_BUDGET`                                                                   | 10                   | 连接失败重试总预算秒数（0=关闭重试）       |
+| `LLM_PROXY_TCP_KEEPALIVE`                                                                             | 1                    | 上游 TCP keepalive 开关（0=关闭） |
+| `LLM_PROXY_TCP_KEEPALIVE_IDLE` / `LLM_PROXY_TCP_KEEPALIVE_INTERVAL` / `LLM_PROXY_TCP_KEEPALIVE_COUNT` | 60 / 10 / 3          | 空闲多久开始探测 / 探测间隔 / 失败次数    |
+| `LLM_PROXY_CLUSTER_SYNC_TOKEN`                                                                        | 空                    | 跨实例配置同步令牌；**留空则同步接口全部关闭** |
 
 ## 桌面版（Electron，Windows / Linux / macOS）
 
@@ -136,7 +138,7 @@ channels:
 ## 测试
 
 ```bash
-python -m pytest tests/ -v          # 65 项端到端：负载/重试/熔断/会话粘性/协议转换/流式/负载探测/模型兜底/热加载/集群同步/环境变量前缀/Playground
+python -m pytest tests/ -v          # 76 项端到端：负载/重试/熔断/会话粘性/协议转换/流式/负载探测/模型兜底/热加载/集群同步/环境变量前缀/Playground
 python tools/mock_upstream.py 9099  # 起一个 mock 上游做手工联调（含 /load 探测端点）
 ```
 
@@ -151,10 +153,10 @@ data/
                      tool_calls/tool 消息、断流或客户端改写历史），命中即沿用渠道
   state.yaml         轮询指针 / 熔断状态
   logs/YYYY-MM-DD.jsonl  调用日志（追加写，可 tail/grep）
-  logs/events-YYYY-MM-DD.jsonl  连接事件（connect/done/disconnect/error，与调用日志同 rid）
+  logs/events-YYYY-MM-DD.jsonl  连接事件（connect/done/disconnect/stream_close/error，与调用日志同 rid）
 ```
 
-连接事件中的 `error` 覆盖两类失败：上游返回 5xx，以及首帧后流式响应中途断流（此时 HTTP 状态已锁定 200，失败只体现在 SSE 错误帧里）。日志页顶部「刷新」会同时刷新调用日志与连接事件。
+连接事件中的 `error` 覆盖两类失败：上游返回 5xx，以及首帧后流式响应中途断流（此时 HTTP 状态已锁定 200，失败只体现在 SSE 错误帧里）。流式结束会校验上游是否给出 `finish_reason` / `usage` / `[DONE]`（Anthropic 为 `message_delta` / `message_stop`）：直接 EOF 且无任何收尾信号视为异常中止，不再补发 `[DONE]` 或正常终止帧，改为发送 SSE error 帧，并在调用日志的 `error` 字段与连接事件中标注。每条流还会写一条 `stream_close` 事件，记录 `close_reason`（normal / upstream_abort / stream_error / client_disconnect）、`chunks`、`last_chunk_ms`、`idle_before_close_ms`、`channel`、`model`、`last_frame`，便于区分网络断连与上游自行停止。上游连接默认启用 TCP keepalive（60s 空闲后 10s 间隔、3 次失败），可用环境变量关闭或调参。流式请求在首帧成功时、非流式请求在发出上游请求前，即写一条 `phase=streaming` 的日志快照（含已确定的渠道与会话亲和信息），结束后再写 `phase=done` 的最终记录；日志页对同一 rid 只展示最新一条，进行中的请求状态列显示「转发中」、耗时列显示已耗时，无需等请求完成即可看到转发去向。日志页激活时每 2.5 秒静默刷新列表与事件（面板展开时）；顶部「刷新」会同时刷新调用日志与连接事件。事件面板按时间倒序展示（最新在前）；同一时间戳内 done/error/disconnect/stream_close 等终止事件在上、connect 起始事件在下。连接事件的 `error.detail` 只写真实失败原因，不含负载探测字样（客户端响应体仍保留完整文案）。负载探测单独写一条 `loadcheck` 事件（渠道、地址、通过/忙、明细、耗时），默认不出现在客户端连接事件面板；点事件面板标题里的「查看负载探测记录」切换查看（API：`/api/log-events?kind=loadcheck`）。调用日志的 `error` 主因始终是真实失败，探测明细只作末尾「`| 探测明细:`」附注（独立字段 `loadcheck_detail`），不会冒充失败原因。调用日志轨迹列显示各次尝试的上游服务器 IP:PORT（从 `base_url` 解析），渠道列显示渠道名，两者区分。
 
 手工修改 `config.yaml` 后，下一次请求（管理面或数据面）会自动检测文件变化并重载，渠道页点「↻ 刷新」即可看到最新值。编辑过程中的非法 YAML 会被忽略并保留内存中的有效配置，修好后无需重启即自动生效。
 

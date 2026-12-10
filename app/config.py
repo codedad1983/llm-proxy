@@ -20,6 +20,11 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
+def _env_bool(name: str, default: bool) -> bool:
+    v = _env(name, "1" if default else "0").strip().lower()
+    return v in ("1", "true", "yes", "on")
+
+
 @dataclass(frozen=True)
 class AppSettings:
     proxy_host: str
@@ -44,6 +49,11 @@ class AppSettings:
     session_ttl: float
     # 跨实例配置同步令牌（数据面 /cluster/config 的 Bearer Token；空=禁用）
     cluster_sync_token: str = ""
+    # 上游 TCP keepalive：默认开启，空闲 60s 后每 10s 探一次，3 次无响应判死
+    tcp_keepalive: bool = True
+    tcp_keepalive_idle: int = 60
+    tcp_keepalive_interval: int = 10
+    tcp_keepalive_count: int = 3
 
 
 def load_settings() -> AppSettings:
@@ -65,4 +75,8 @@ def load_settings() -> AppSettings:
         load_check_retry_budget=float(_env("LLM_PROXY_LOAD_CHECK_RETRY_BUDGET", "10")),
         session_ttl=float(_env("LLM_PROXY_SESSION_TTL", "86400")),
         cluster_sync_token=_env("LLM_PROXY_CLUSTER_SYNC_TOKEN", ""),
+        tcp_keepalive=_env_bool("LLM_PROXY_TCP_KEEPALIVE", True),
+        tcp_keepalive_idle=_env_int("LLM_PROXY_TCP_KEEPALIVE_IDLE", 60),
+        tcp_keepalive_interval=_env_int("LLM_PROXY_TCP_KEEPALIVE_INTERVAL", 10),
+        tcp_keepalive_count=_env_int("LLM_PROXY_TCP_KEEPALIVE_COUNT", 3),
     )

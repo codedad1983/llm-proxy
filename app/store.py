@@ -250,21 +250,39 @@ class Store:
             pass  # 事件日志失败绝不影响请求处理
 
     def read_events(self, date: str | None = None, limit: int = 200,
-                    rid: str | None = None) -> tuple[list[dict], int]:
-        """倒序读取事件日志，返回 (页, 总数)。"""
+                    rid: str | None = None, kind: str = "client") -> tuple[list[dict], int]:
+        """按时间倒序读取事件；同一时间戳内终止事件在前、connect 起始事件在后。
+
+        事件面板需求：最新事件在最上。若 connect/done 落在同一秒（秒级 ts），
+        倒序时二者次序不定——用次级键把 done/error/disconnect/stream_close
+        这类终止事件排到 connect 前面，保证同秒内「结果在上、发起在下」。
+
+        kind="client"（默认）只返回 connect/done/error/disconnect/stream_close；
+        kind="loadcheck" 只返回负载探测事件，两者分开，避免探测信息混进
+        客户端连接事件面板。
+        """
         files = sorted(self.logs_dir.glob("events-*.jsonl"), reverse=True)
         if date:
             files = [f for f in files if f[7:-6] == date]  # events-YYYY-MM-DD.jsonl
         rows: list[dict] = []
         for f in files:
-            for line in reversed(f.read_text(encoding="utf-8").splitlines()):
+            for line in f.read_text(encoding="utf-8").splitlines():
                 try:
                     r = json.loads(line)
                 except json.JSONDecodeError:
                     continue
                 if rid and r.get("rid") != rid:
                     continue
+                is_probe = r.get("type") == "loadcheck"
+                if kind == "loadcheck" and not is_probe:
+                    continue
+                if kind != "loadcheck" and is_probe:
+                    continue
                 rows.append(r)
+        terminal = {"done", "error", "disconnect", "stream_close"}
+        # 倒序：ts 新的在前；同 ts 时终止事件（rank=1）排在 connect（rank=0）前
+        rows.sort(key=lambda r: (r.get("ts", ""), 1 if r.get("type") in terminal else 0),
+                  reverse=True)
         return rows[:limit], len(rows)
 
     def read_logs(self, date: str | None = None, limit: int = 200,
@@ -279,6 +297,7 @@ class Store:
         if date:
             files = [f for f in files if f.stem == date]
         rows: list[dict] = []
+        seen_rids: set[str] = set()
         for f in files:
             lines = f.read_text(encoding="utf-8").splitlines()
             for line in reversed(lines):
@@ -286,6 +305,13 @@ class Store:
                     r = json.loads(line)
                 except json.JSONDecodeError:
                     continue
+                # 流式请求会写两条：首帧的 streaming 快照 + 结束时的 done 最终记录。
+                # 倒序读取先遇到最终记录，同一 rid 只保留第一条（最新）。
+                r_id = r.get("rid")
+                if r_id and r_id in seen_rids:
+                    continue
+                if r_id:
+                    seen_rids.add(r_id)
                 if rid and r.get("rid") != rid:
                     continue
                 if channel and r.get("channel") != channel:

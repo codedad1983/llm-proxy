@@ -246,7 +246,7 @@
         </colgroup>
         <thead class="sticky-th"><tr><th>时间 · rid</th><th>Key</th><th>端点</th><th>模型</th><th>渠道</th><th>流式</th><th>状态</th><th>耗时</th><th>tokens</th><th>轨迹 / 错误 / 会话亲和</th></tr></thead>
         <tbody>
-        <template x-for="(l,i) in logs" :key="i">
+        <template x-for="(l,i) in logs" :key="l.rid+'_'+(l.phase||'')+'_'+(l.total_ms||0)">
           <tr>
             <td class="text-xs whitespace-nowrap"><div x-text="l.ts"></div><div class="text-gray-400" x-text="l.rid||'-'"></div></td>
             <td class="text-xs" x-text="l.key"></td>
@@ -254,13 +254,13 @@
             <td class="text-xs" x-text="l.model"></td>
             <td class="text-xs" x-text="l.channel||'-'"></td>
             <td class="text-xs" x-text="l.stream?'是':'否'"></td>
-            <td class="text-xs"><span :class="l.status===200?'text-green-600':'text-red-500'" x-text="l.status"></span></td>
-            <td class="text-xs" x-text="l.total_ms+'ms'"></td>
+            <td class="text-xs"><span x-show="l.phase==='streaming'" class="text-blue-600">转发中</span><span x-show="l.phase!=='streaming'" :class="l.status===200?'text-green-600':'text-red-500'" x-text="l.status"></span></td>
+            <td class="text-xs" x-text="(l.phase==='streaming'?'已用 ':'')+l.total_ms+'ms'"></td>
             <td class="text-xs" x-text="(l.usage&&l.usage.total_tokens)||0"></td>
             <td class="text-xs w-full" :title="logDetail(l)">
               <!-- 错误原因优先展示：503/502 的 rl.error 现在与客户端看到的一致 -->
               <div class="text-red-600 break-all" x-show="l.error" x-text="'✗ '+l.error"></div>
-              <div class="truncate" x-text="(l.attempts||[]).map(a=>`${a.channel}:${a.outcome}${a.error?'('+a.error.slice(0,60)+')':''}`).join(' → ') || '—'"></div>
+              <div class="truncate" x-text="(l.attempts||[]).map(a=>`${a.addr||a.channel}:${a.outcome}${a.error?'('+a.error.slice(0,60)+')':''}`).join(' → ') || '—'"></div>
               <div class="text-blue-600 truncate" x-show="l.client||l.session_prev" x-text="logAffinity(l)"></div>
               <div class="text-orange-500" x-show="l.dropped" x-text="'丢弃: '+l.dropped"></div>
               <div class="text-purple-600" x-show="l.disconnect" x-text="l.disconnect"></div>
@@ -282,20 +282,28 @@
       <div class="border rounded bg-white" :class="showEvents ? 'logs-events' : 'shrink0'">
         <button class="w-full text-left px-3 py-2 text-sm font-bold flex items-center gap-2 shrink0"
                 @click="showEvents=!showEvents; if(showEvents) loadEvents()">
-          <span x-text="showEvents?'▾':'▸'"></span> 客户端连接 / 断开事件
+          <span x-text="showEvents?'▾':'▸'"></span>
+          <span x-text="eventKind==='client'?'客户端连接 / 断开事件':'负载探测记录'"></span>
+          <span class="text-xs font-normal text-blue-600 underline"
+                @click.stop="switchEventKind(eventKind==='client'?'loadcheck':'client')"
+                x-text="eventKind==='client'?'查看负载探测记录':'返回客户端事件'"></span>
           <span class="ml-auto text-xs font-normal text-gray-400" x-text="`共 ${logEvents.length} 条（最新在前）`"></span>
         </button>
         <div x-show="showEvents" class="px-3 pb-3 logs-events-list">
-          <div class="text-xs text-gray-500 mb-1">connect=请求到达 · done=正常完成 · disconnect=客户端提前断开 · error=异常（含上游断流 / 5xx）</div>
-          <template x-for="(e,i) in logEvents" :key="i">
+          <div class="text-xs text-gray-500 mb-1" x-show="eventKind==='client'">connect=请求到达 · done=正常完成 · disconnect=客户端提前断开 · error=异常（含上游断流 / 5xx）</div>
+          <div class="text-xs text-gray-500 mb-1" x-show="eventKind==='loadcheck'">loadcheck=选渠道前的负载探测，单独记录，不属于客户端连接事件（ok=通过 · busy=忙跳过）</div>
+          <template x-for="(e,i) in logEvents" :key="(e.rid||'')+'_'+e.type+'_'+e.ts+'_'+i">
             <div class="text-xs flex gap-2 py-0.5 border-b border-gray-100">
               <span class="text-gray-400" x-text="e.ts"></span>
-              <span :class="e.type==='disconnect'||e.type==='error'?'text-red-600':'text-green-700'"
+              <span :class="e.type==='disconnect'||e.type==='error'?'text-red-600':(e.type==='loadcheck'?'text-gray-500':'text-green-700')"
                     x-text="e.type"></span>
               <span class="text-gray-600" x-text="e.client"></span>
               <span x-text="e.method+' '+e.path"></span>
+              <span x-show="eventKind==='loadcheck'" x-text="(e.channel||'')+(e.addr?(' '+e.addr):'')"></span>
               <span class="text-blue-600" x-text="e.rid"></span>
-              <span class="text-gray-500" x-text="e.detail|| (e.status?('HTTP '+e.status+' · '+e.ms+'ms'):'')"></span>
+              <span class="text-gray-500" x-text="eventKind==='loadcheck'
+                ? ((e.outcome||'')+(e.ms!=null?(' · '+e.ms+'ms'):'')+(e.detail?(' · '+e.detail):''))
+                : (e.detail|| (e.status?('HTTP '+e.status+' · '+e.ms+'ms'):''))"></span>
             </div>
           </template>
           <div x-show="!logEvents.length" class="text-xs text-gray-400 py-3">暂无事件</div>
@@ -452,7 +460,7 @@ function app(){
     lcTest:{running:false, result:null},
     logs:[], logTotal:0, logOffset:0, logDates:[],
     logFilter:{date:'', channel:'', key:'', status:''},
-    logEvents:[], showEvents:false,
+    logEvents:[], showEvents:false, eventKind:'client',
     pg:{endpoint:'openai_chat', key:'', model:'', models:[], customModel:'',
        stream:true, raw:false, prompt:'', output:'', rawText:'', running:false, error:false},
     cluster:{peers:[], syncEnabled:false, result:'', busy:false,
@@ -487,6 +495,14 @@ function app(){
     async init(){
       const r=await fetch('/api/status',{headers:this.hdrs()});
       if(r.ok){ this.authed=true; await this.refreshAll(); }
+      // 日志页激活时每 2.5s 静默刷新列表：流式/非流式进行中的请求
+      // 首帧（或发出上游请求）后即落快照，无需手动点刷新即可看到渠道与亲和。
+      setInterval(()=>{
+        if(this.authed && this.tab==='logs'){
+          this.loadLogs(this.logOffset).catch(()=>{});
+          if(this.showEvents) this.loadEvents().catch(()=>{});
+        }
+      }, 2500);
     },
     async login(){ this.loginErr=''; this.authed=true;
       try{ await this.refreshAll(); }catch(e){} },
@@ -653,7 +669,7 @@ function app(){
       return p.join(' | ');
     },
     logDetail(l){
-      const a=(l.attempts||[]).map(x=>`${x.channel}:${x.outcome}${x.error?'('+x.error+')':''}`).join(' → ');
+      const a=(l.attempts||[]).map(x=>`${x.addr||x.channel}:${x.outcome}${x.error?'('+x.error+')':''}`).join(' → ');
       return [l.error?'错误: '+l.error:'', a, this.logAffinity(l),
               l.dropped?'丢弃: '+l.dropped:'', l.disconnect||'',
               l.loadcheck_skipped&&l.loadcheck_skipped.length?'探测跳过: '+l.loadcheck_skipped.join(', '):'']
@@ -664,8 +680,12 @@ function app(){
       await Promise.all([this.loadLogs(0), this.loadEvents()]);
     },
     async loadEvents(){
-      const d=await (await this.api('/api/log-events?limit=100')).json();
+      const d=await (await this.api('/api/log-events?limit=100&kind='+this.eventKind)).json();
       this.logEvents=d.events;
+    },
+    async switchEventKind(kind){
+      this.eventKind=kind;
+      await this.loadEvents();
     },
     async loadLogs(offset){
       this.logOffset=offset;

@@ -11,7 +11,16 @@ import httpx
 
 from ..ir import Dropped
 from ..transform import anthropic as anth_t
-from .base import RequestSpec, UpstreamAdapter, join_url, strip_ir_keys
+from .base import (
+    ABORT_REASON_KEY,
+    STREAM_ABORT_MSG,
+    STREAM_COMPLETE_KEY,
+    RequestSpec,
+    UpstreamAdapter,
+    join_url,
+    mark_stream_complete,
+    strip_ir_keys,
+)
 
 
 class AnthropicAdapter(UpstreamAdapter):
@@ -54,6 +63,10 @@ class AnthropicAdapter(UpstreamAdapter):
                 try:
                     evt = json.loads(data_buf)
                     t = evt.get("type")
+                    # message_delta / message_stop 是 Anthropic 的正常收尾信号；
+                    # message_start 里的 input usage 不算（中止前也会出现）。
+                    if t in ("message_delta", "message_stop"):
+                        mark_stream_complete(usage_ref)
                     if t == "message_start":
                         u = evt.get("message", {}).get("usage", {})
                         usage_ref["usage"] = {"prompt_tokens": u.get("input_tokens", 0),
@@ -71,6 +84,8 @@ class AnthropicAdapter(UpstreamAdapter):
                     else f"data: {data_buf}\n\n"
                 yield block
                 event_name, data_buf = "", ""
+        if not usage_ref.get(STREAM_COMPLETE_KEY):
+            usage_ref[ABORT_REASON_KEY] = STREAM_ABORT_MSG
 
     async def stream_to_ir(self, resp: httpx.Response) -> AsyncIterator[dict]:
         async for evt in anth_t.ir_events_from_anthropic_sse(resp.aiter_lines()):

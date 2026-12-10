@@ -522,7 +522,9 @@ async def ir_events_from_anthropic_sse(lines) -> AsyncIterator[dict]:
                 }
             elif et == "message_stop":
                 if not done_sent:
-                    yield {"_ir_type": "done", "finish_reason": None}
+                    # message_stop 本身就是正常收尾信号（可能不带 finish_reason/usage）
+                    yield {"_ir_type": "done", "finish_reason": None,
+                           "_stream_complete": True}
             elif et == "error":
                 err = evt.get("error", {})
                 raise UpstreamStreamError(err.get("message", "anthropic stream error"))

@@ -58,8 +58,43 @@ def strip_ir_keys(body: dict) -> dict:
     return out
 
 
-async def sse_json_lines(resp: httpx.Response) -> AsyncIterator[dict]:
-    """解析 SSE 流中的 data: 行为 JSON dict（跳过 ping/空行/非 data 行）。"""
+STREAM_COMPLETE_KEY = "stream_completed"     # usage_ref：上游已给出正常收尾信号
+ABORT_REASON_KEY = "abort_reason"            # usage_ref：EOF 时无收尾信号，判为异常中止
+STREAM_ABORT_MSG = "upstream stream ended without finish_reason / usage / [DONE]"
+
+
+def mark_stream_complete(usage_ref: dict | None) -> None:
+    """记录上游正常收尾信号；后续 EOF 不再视为异常中止。"""
+    if usage_ref is not None:
+        usage_ref[STREAM_COMPLETE_KEY] = True
+
+
+def _parse_sse_data(data: str, usage_ref: dict | None) -> tuple[bool, dict | None]:
+    """解析一条 SSE data：返回 (是否终止帧, JSON 对象)，顺带记录收尾信号。"""
+    if data == "[DONE]":
+        mark_stream_complete(usage_ref)
+        return True, None
+    try:
+        obj = json.loads(data)
+    except json.JSONDecodeError:
+        return False, None
+    if isinstance(obj, dict):
+        if obj.get("usage"):
+            mark_stream_complete(usage_ref)
+        for c in obj.get("choices") or []:
+            if isinstance(c, dict) and c.get("finish_reason"):
+                mark_stream_complete(usage_ref)
+                break
+    return False, obj
+
+
+async def sse_json_lines(resp: httpx.Response,
+                         usage_ref: dict | None = None) -> AsyncIterator[dict]:
+    """解析 SSE 流中的 data: 行为 JSON dict（跳过 ping/空行/非 data 行）。
+
+    usage_ref 非空时同步记录是否见过 finish_reason / usage / [DONE]，
+    供 relay 区分「正常结束」与「上游被中止后直接断连」。
+    """
     data_buf = ""
     async for line in resp.aiter_lines():
         line = line.strip()
@@ -67,17 +102,14 @@ async def sse_json_lines(resp: httpx.Response) -> AsyncIterator[dict]:
             data_buf += line[5:].strip()
             continue
         if line == "" and data_buf:
-            if data_buf != "[DONE]":
-                try:
-                    yield json.loads(data_buf)
-                except json.JSONDecodeError:
-                    pass
+            _, obj = _parse_sse_data(data_buf, usage_ref)
+            if obj is not None:
+                yield obj
             data_buf = ""
-    if data_buf and data_buf != "[DONE]":
-        try:
-            yield json.loads(data_buf)
-        except json.JSONDecodeError:
-            pass
+    if data_buf:
+        _, obj = _parse_sse_data(data_buf, usage_ref)
+        if obj is not None:
+            yield obj
 
 
 class UpstreamAdapter(ABC):

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import socket
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -15,7 +16,7 @@ import pytest
 
 from app.admin_api import create_admin_app
 from app.config import AppSettings
-from app.engine import ProxyEngine
+from app.engine import ProxyEngine, tcp_keepalive_socket_options
 from app.loadcheck import LoadChecker
 from app.ir import Dropped
 from app.selector import ChannelSelector
@@ -66,6 +67,19 @@ def openai_sse_body() -> bytes:
     ]
     return b"".join(
         f"data: {json.dumps(c)}\n\n".encode() for c in chunks) + b"data: [DONE]\n\n"
+
+
+def openai_aborted_sse_body() -> bytes:
+    """有正文但没有 finish_reason / usage / [DONE]：模拟上游被中止后直接断连。"""
+    chunks = [
+        {"id": "c1", "object": "chat.completion.chunk", "model": "gpt-4o-mini",
+         "choices": [{"index": 0, "delta": {"content": "Hel"},
+                      "finish_reason": None}]},
+        {"id": "c1", "object": "chat.completion.chunk", "model": "gpt-4o-mini",
+         "choices": [{"index": 0, "delta": {"content": "lo"},
+                      "finish_reason": None}]},
+    ]
+    return b"".join(f"data: {json.dumps(c)}\n\n".encode() for c in chunks)
 
 
 class MockUpstream:
@@ -142,6 +156,43 @@ CH_ANTH = {"name": "ant", "protocol": "anthropic", "base_url": "http://up-ant",
 @pytest.fixture()
 def tmp_clean(tmp_path):
     yield tmp_path
+
+
+def test_server_addr_extraction():
+    """轨迹列展示的上游地址从 base_url 解析出 IP:PORT，与渠道名区分。"""
+    from app.engine import _server_addr
+    assert _server_addr({"base_url": "http://192.168.0.112:8080/", "name": "my-channel"}) \
+        == "192.168.0.112:8080"
+    assert _server_addr({"base_url": "https://api.example.com/v1", "name": "n"}) \
+        == "api.example.com"
+    assert _server_addr({"addr": "10.0.0.2:9000", "name": "n"}) == "10.0.0.2:9000"
+    assert _server_addr({"name": "192.168.1.1:8080"}) == "192.168.1.1:8080"
+    assert _server_addr({}) == ""
+
+
+# ---------- 0. 上游 TCP keepalive ----------
+def test_tcp_keepalive_socket_options(tmp_clean):
+    settings = make_settings(tmp_clean)
+    opts = tcp_keepalive_socket_options(settings)
+    assert (socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1) in opts
+    for name, value in (("TCP_KEEPIDLE", settings.tcp_keepalive_idle),
+                        ("TCP_KEEPINTVL", settings.tcp_keepalive_interval),
+                        ("TCP_KEEPCNT", settings.tcp_keepalive_count)):
+        opt = getattr(socket, name, None)
+        if opt is not None:
+            assert (socket.IPPROTO_TCP, opt, value) in opts, name
+
+    # 默认引擎的上游 client 确实带着这些 socket 选项
+    store = Store(settings.data_dir)
+    selector = ChannelSelector(store, settings.breaker_fail_threshold,
+                               settings.breaker_cooldown)
+    engine = ProxyEngine(settings, store, selector)
+    assert engine.client._transport._pool._socket_options == opts
+    asyncio.run(engine.close())
+
+    assert tcp_keepalive_socket_options(replace(settings, tcp_keepalive=False)) == []
+    assert tcp_keepalive_socket_options(
+        replace(settings, tcp_keepalive_idle=0)) == []
 
 
 # ---------- 1. 负载均衡：加权轮询分摊 ----------
@@ -302,6 +353,175 @@ def test_stream_passthrough(tmp_clean):
         and json.loads(l[5:]).get("choices"))
     assert text == "Hello"
     assert "data: [DONE]" in out
+    logs, _ = store.read_logs()
+    assert logs[0]["error"] == "" and logs[0]["status"] == 200, logs[0]
+    events, _ = store.read_events(rid=logs[0]["rid"])
+    close = next(e for e in events if e["type"] == "stream_close")
+    assert close["close_reason"] == "normal" and close["chunks"] >= 4, close
+    assert "error" not in close and close["idle_before_close_ms"] >= 0, close
+    asyncio.run(engine.close())
+
+
+# ---------- 7a. 首帧即落日志：流未结束就能看到渠道/亲和，结束后按 rid 去重 ----------
+def test_stream_first_frame_log_visible(tmp_clean):
+    engine, store, sel = build_engine(tmp_clean, MockUpstream().stream_handler)
+
+    async def run():
+        configured_store_add(store, [dict(CH_A)])
+        msgs = [{"role": "user", "content": "first-frame"}]
+        # 第一轮：首帧成功即绑定会话
+        r1 = await engine.proxy_chat("openai_chat", {
+            "model": "gpt-4o-mini", "stream": True, "messages": msgs},
+            "t", client="c", rid="ff-r1")
+        async for _ in r1.body_iterator:
+            pass
+        # 第二轮：追加 assistant+user。proxy_chat 返回时首帧已拉取，
+        # 但 relay 生成器尚未消费 → 此刻只有 streaming 快照，无最终记录。
+        msgs2 = msgs + [{"role": "assistant", "content": "Hello!"},
+                        {"role": "user", "content": "more"}]
+        r2 = await engine.proxy_chat("openai_chat", {
+            "model": "gpt-4o-mini", "stream": True, "messages": msgs2},
+            "t", client="c", rid="ff-r2")
+        live, _ = store.read_logs(rid="ff-r2")
+        assert len(live) == 1 and live[0]["phase"] == "streaming", live
+        assert live[0]["channel"] == "a" and live[0]["session_hit"] is True, live[0]
+        assert live[0]["session_prev_channel"] == "a", live[0]
+        # 消费完流 → 最终记录写入
+        async for _ in r2.body_iterator:
+            pass
+        final, _ = store.read_logs(rid="ff-r2")
+        assert len(final) == 1 and final[0]["phase"] == "done", final
+        assert final[0]["status"] == 200, final[0]
+        # 原始文件保留两行（快照 + 最终），但读取端按 rid 去重只暴露一条
+        raw = [json.loads(l) for l in store.log_path_today().read_text(
+            encoding="utf-8").splitlines() if l.strip()]
+        assert sum(1 for x in raw if x.get("rid") == "ff-r2") == 2, raw
+
+    asyncio.run(run())
+    asyncio.run(engine.close())
+
+
+# ---------- 7a2. 非流式：发出上游请求前即写进行中快照 ----------
+def test_nonstream_request_log_visible_before_response(tmp_clean):
+    seen: dict = {}
+
+    def observe_handler(request: httpx.Request) -> httpx.Response:
+        # 此刻快照应已落盘，最终记录尚未写入（请求还在本 handler 内）
+        live, _ = store.read_logs(rid="ns-live")
+        seen["live"] = live
+        return MockUpstream().handler(request)
+
+    engine, store, sel = build_engine(tmp_clean, observe_handler)
+
+    async def run():
+        configured_store_add(store, [dict(CH_A)])
+        r = await engine.proxy_chat("openai_chat", {
+            "model": "gpt-4o-mini",
+            "messages": [{"role": "user", "content": "nonstream"}]},
+            "t", client="c", rid="ns-live")
+        assert r.status_code == 200
+        return r
+
+    asyncio.run(run())
+    live = seen["live"]
+    assert len(live) == 1 and live[0]["phase"] == "streaming", live
+    assert live[0]["channel"] == "a", live[0]   # 非流式在 attempt 前就必须带渠道
+    # 进行中快照的轨迹列显示上游服务器 IP:PORT（addr），不是渠道名；
+    # attempts 补一条「转发中」占位，否则前端 join()||'—' 显示成一横线
+    assert live[0]["attempts"] and live[0]["attempts"][0]["addr"] == "up-a" \
+        and live[0]["attempts"][0]["outcome"] == "转发中", live[0]
+    final, _ = store.read_logs(rid="ns-live")
+    assert len(final) == 1 and final[0]["phase"] == "done", final
+    assert final[0]["status"] == 200, final[0]
+    asyncio.run(engine.close())
+
+
+# ---------- 7b. 上游异常中止：补 error 帧 + error 事件，不再补 [DONE] ----------
+def test_stream_abort_passthrough_reports_error(tmp_clean):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=openai_aborted_sse_body(),
+                              headers={"content-type": "text/event-stream"})
+
+    engine, store, _ = build_engine(tmp_clean, handler)
+
+    async def run():
+        configured_store_add(store, [dict(CH_A)])
+        r = await engine.proxy_chat(
+            "openai_chat",
+            {"model": "gpt-4o-mini", "stream": True,
+             "messages": [{"role": "user", "content": "hi"}]},
+            "t", client="c", rid="ab-pt")
+        return b"".join([c.encode() if isinstance(c, str) else c
+                         async for c in r.body_iterator]).decode()
+
+    out = asyncio.run(run())
+    assert '"error"' in out and "upstream stream aborted" in out, out
+    assert "data: [DONE]" not in out, out
+    assert out.index("Hel") < out.index('"error"'), out
+    logs, _ = store.read_logs(rid="ab-pt")
+    assert len(logs) == 1 and "without finish_reason" in logs[0]["error"], logs
+    assert logs[0]["status"] == 502, logs[0]
+    events, _ = store.read_events(rid="ab-pt")
+    assert any(e["type"] == "error" for e in events), events
+    close = next(e for e in events if e["type"] == "stream_close")
+    assert close["close_reason"] == "upstream_abort", close
+    assert close["chunks"] >= 2 and close["last_chunk_ms"] >= 0, close
+    assert close["idle_before_close_ms"] >= 0 and close["channel"] == "a", close
+    assert close["last_frame"].startswith("data:"), close
+    err = next(e for e in events if e["type"] == "error")
+    assert err["chunks"] == close["chunks"] and "without finish_reason" in err["error"], err
+    asyncio.run(engine.close())
+
+
+def test_stream_abort_converted_drops_message_stop(tmp_clean):
+    """转换路径：上游无收尾信号时，不向客户端发正常的 message_stop。"""
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=openai_aborted_sse_body(),
+                              headers={"content-type": "text/event-stream"})
+
+    engine, store, _ = build_engine(tmp_clean, handler)
+
+    async def run():
+        configured_store_add(store, [dict(CH_A)])
+        r = await engine.proxy_chat(
+            "anthropic_messages",
+            {"model": "gpt-4o-mini", "stream": True, "max_tokens": 50,
+             "messages": [{"role": "user", "content": "hi"}]},
+            "t", client="c", rid="ab-cv")
+        return b"".join([c.encode() if isinstance(c, str) else c
+                         async for c in r.body_iterator]).decode()
+
+    out = asyncio.run(run())
+    assert "event: error" in out and "upstream stream aborted" in out, out
+    assert "event: message_stop" not in out, out
+    logs, _ = store.read_logs(rid="ab-cv")
+    assert len(logs) == 1 and "without finish_reason" in logs[0]["error"], logs
+    asyncio.run(engine.close())
+
+
+def test_stream_done_without_finish_reason_is_not_abort(tmp_clean):
+    """只有 [DONE] 也算正常收尾，不能误判成上游中止。"""
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = (b'data: {"choices":[{"delta":{"content":"Hi"}}]}\n\n'
+                b"data: [DONE]\n\n")
+        return httpx.Response(200, content=body,
+                              headers={"content-type": "text/event-stream"})
+
+    engine, store, _ = build_engine(tmp_clean, handler)
+
+    async def run():
+        configured_store_add(store, [dict(CH_A)])
+        r = await engine.proxy_chat("openai_chat", {
+            "model": "gpt-4o-mini", "stream": True,
+            "messages": [{"role": "user", "content": "hi"}]}, "t",
+            client="c", rid="done-only")
+        return b"".join([c.encode() if isinstance(c, str) else c
+                         async for c in r.body_iterator]).decode()
+
+    out = asyncio.run(run())
+    assert "data: [DONE]" in out and "error" not in out, out
+    logs, _ = store.read_logs(rid="done-only")
+    assert logs[0]["error"] == "" and logs[0]["status"] == 200, logs[0]
     asyncio.run(engine.close())
 
 
@@ -1517,6 +1737,113 @@ def test_503_log_contains_error_reason(tmp_clean):
     asyncio.run(engine.close())
 
 
+def test_connection_events_exclude_loadcheck_detail(tmp_clean):
+    """503 的探测明细只留在请求日志里；客户端连接事件只写客户端可见原因。"""
+    mock = MockUpstream()
+    engine, store, sel = build_engine(tmp_clean, mock.handler)
+
+    async def run():
+        configured_store_add(store, [dict(CH_LC1)])
+        mock.load_bodies["http://up-lc1/load"] = [lc_body(5)]
+        async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(
+                    app=create_service_app(engine, store, make_settings(tmp_clean))),
+                base_url="http://data",
+                headers={"Authorization": "Bearer sk-proxy-test"}) as c:
+            r = await c.post("/v1/chat/completions", json={
+                "model": "lc-gpt", "messages": [{"role": "user", "content": "hi"}]})
+        events, _ = store.read_events()
+        logs, _ = store.read_logs()
+        await engine.close()
+        return r, events, logs
+
+    r, events, logs = asyncio.run(run())
+    assert r.status_code == 503
+    err_events = [e for e in events if e["type"] == "error"]
+    assert len(err_events) == 1, events
+    detail = err_events[0]["detail"]
+    assert "all upstream channels are busy" in detail, detail
+    assert "探测明细" not in detail and "regex not matched" not in detail, detail
+    # 请求日志仍保留完整内部排障信息，便于定位是哪条探测规则没过
+    assert "探测明细" in logs[0]["error"] and "regex not matched" in logs[0]["error"], logs
+    assert logs[0]["client_error"] == detail, (logs[0], detail)
+
+
+def test_loadcheck_event_recorded_separately(tmp_clean):
+    """探测结果单独记一条 loadcheck 事件，默认不出现在客户端连接事件里。"""
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and str(request.url).endswith("/load"):
+            return httpx.Response(200, text=lc_body(9))  # 忙 → 跳过
+        return httpx.Response(200, json=OPENAI_OK)
+
+    engine, store, _ = build_engine(tmp_clean, handler)
+
+    async def run():
+        configured_store_add(store, [dict(CH_LC1), dict(CH_A)])
+        async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(
+                    app=create_service_app(engine, store, make_settings(tmp_clean))),
+                base_url="http://data",
+                headers={"Authorization": "Bearer sk-proxy-test"}) as c:
+            r = await c.post("/v1/chat/completions", json={
+                "model": "unlisted-model",  # 兜底全渠道，才会先探测 lc1
+                "messages": [{"role": "user", "content": "hi"}]})
+        client_evs, _ = store.read_events()
+        probes, _ = store.read_events(kind="loadcheck")
+        await engine.close()
+        return r, client_evs, probes
+
+    r, client_evs, probes = asyncio.run(run())
+    assert r.status_code == 200
+    # 客户端连接事件不含探测事件，也不含探测字样
+    assert {e["type"] for e in client_evs} == {"connect", "done"}, client_evs
+    assert all("probe" not in str(e) and "探测" not in str(e) for e in client_evs)
+    # 探测单独一条，字段齐全
+    assert len(probes) == 1, probes
+    p = probes[0]
+    assert p["type"] == "loadcheck" and p["outcome"] == "busy"
+    assert p["channel"] == "lc1" and p["addr"] == "up-lc1"
+    assert "regex not matched" in p["detail"] and p["rid"] == client_evs[0]["rid"]
+
+
+def test_502_error_reason_is_real_failure_not_probe(tmp_clean):
+    """探测跳过后真实转发失败：主因必须是真实异常，probe failed 只能作附注。"""
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and str(request.url).endswith("/load"):
+            return httpx.Response(200, text=lc_body(9))  # lc1 忙，被跳过
+        if str(request.url).endswith("/v1/chat/completions"):
+            raise httpx.ReadTimeout("")  # 真实转发失败（空消息，靠类型名识别）
+        return httpx.Response(404, json={"error": "not found"})
+
+    engine, store, _ = build_engine(tmp_clean, handler)
+
+    async def run():
+        configured_store_add(store, [dict(CH_LC1), dict(CH_A)])
+        async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(
+                    app=create_service_app(engine, store, make_settings(tmp_clean))),
+                base_url="http://data",
+                headers={"Authorization": "Bearer sk-proxy-test"}) as c:
+            r = await c.post("/v1/chat/completions", json={
+                "model": "unlisted-model",  # 触发全渠道兜底，才会先探测 lc1
+                "messages": [{"role": "user", "content": "hi"}]})
+        events, _ = store.read_events()
+        logs, _ = store.read_logs()
+        await engine.close()
+        return r, events, logs
+
+    r, events, logs = asyncio.run(run())
+    assert r.status_code == 502
+    log = logs[0]
+    assert log["error"].startswith("all upstream attempts failed"), log
+    assert "ReadTimeout" in log["error"], log
+    assert " | 探测明细: " in log["error"] and "regex not matched" in log["error"], log
+    assert log["loadcheck_skipped"] == ["lc1"], log
+    err = next(e for e in events if e["type"] == "error")
+    assert "all upstream attempts failed" in err["detail"], err
+    assert "探测明细" not in err["detail"] and "load-check skipped" not in err["detail"], err
+
+
 def test_502_log_contains_upstream_error(tmp_clean):
     """502 上游失败也要在日志顶层 error 写出原因（此前只进 HTTP body）。"""
     engine, store, sel = build_engine(
@@ -1705,6 +2032,28 @@ def test_events_file_not_mixed_into_request_logs(tmp_clean):
     assert total == 1 and rows[0]["error"] == "busy" and "type" not in rows[0], rows
     evs, n = store.read_events()
     assert n == 1 and evs[0]["type"] == "connect", evs
+
+
+def test_events_grouped_in_chronological_order(tmp_clean):
+    """事件按时间倒序；同一时间戳内 done/error 终止事件在上、connect 在下。"""
+    store = Store(make_settings(tmp_clean).data_dir)
+    asyncio.run(store.load())
+    for rid, ts in (("old", "2026-01-01T10:00:00"),
+                    ("new", "2026-01-01T11:00:00")):
+        store.append_event_sync({"ts": ts, "type": "connect", "rid": rid})
+        store.append_event_sync({"ts": ts, "type": "done", "rid": rid,
+                                 "status": 200, "ms": 100})
+    evs, total = store.read_events()
+    assert total == 4
+    # 最新时间的请求在前；同秒内终止事件（done）在前、connect 在后
+    assert [e["type"] for e in evs] == ["done", "connect", "done", "connect"], evs
+    assert {e["rid"] for e in evs[:2]} == {"new"}, evs
+    assert {e["rid"] for e in evs[2:]} == {"old"}, evs
+    # error 也属终止事件，同秒内排在 connect 之前
+    store.append_event_sync({"ts": "2026-01-01T12:00:00", "type": "connect", "rid": "err"})
+    store.append_event_sync({"ts": "2026-01-01T12:00:00", "type": "error", "rid": "err"})
+    one, _ = store.read_events(rid="err")
+    assert [e["type"] for e in one] == ["error", "connect"], one
 
 
 class AbortStream(httpx.AsyncByteStream):
