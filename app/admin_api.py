@@ -316,19 +316,22 @@ def create_admin_app(settings: AppSettings, store: Store, selector: ChannelSelec
             date=q.get("date"), limit=min(int(q.get("limit", 50)), 500),
             offset=int(q.get("offset", 0)), channel=q.get("channel"),
             key=q.get("key"), status=q.get("status"), since=q.get("since"))
+        # 负载探测事件按 rid 直接并入日志行，前端无需单独请求
+        probes = store.loadchecks_by_rids([l["rid"] for l in page if l.get("rid")])
+        for row in page:
+            row["loadcheck_events"] = probes.get(row.get("rid", ""), [])
         return {"logs": page, "total": total, "dates": store.list_log_dates()}
 
     @app.get("/api/log-events")
     async def get_log_events(request: Request):
-        """客户端连接/断开事件（与 /api/logs 的 rid 关联）。"""
+        """客户端连接/断开事件；负载探测已随 /api/logs 按 rid 融合返回。"""
         r = await guard(request)
         if r:
             return r
         q = request.query_params
-        kind = q.get("kind", "client")
         page, total = store.read_events(
             date=q.get("date"), limit=min(int(q.get("limit", 100)), 500),
-            rid=q.get("rid"), kind=kind)
+            rid=q.get("rid"))
         return {"events": page, "total": total}
 
     @app.delete("/api/logs")

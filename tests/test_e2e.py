@@ -1844,8 +1844,8 @@ def test_502_error_reason_is_real_failure_not_probe(tmp_clean):
     assert "探测明细" not in err["detail"] and "load-check skipped" not in err["detail"], err
 
 
-def test_502_log_contains_upstream_error(tmp_clean):
-    """502 上游失败也要在日志顶层 error 写出原因（此前只进 HTTP body）。"""
+def test_upstream_5xx_status_and_body_passthrough(tmp_clean):
+    """拿到上游 HTTP 响应即原样透传；日志 error 仍保留完整原因。"""
     engine, store, sel = build_engine(
         tmp_clean, lambda req: httpx.Response(500, json={"error": {"message": "boom"}}))
 
@@ -1856,8 +1856,9 @@ def test_502_log_contains_upstream_error(tmp_clean):
         return r, store.read_logs()[0][0]
 
     r, log = asyncio.run(run())
-    assert r.status_code == 502
-    assert "all upstream attempts failed" in log["error"], log
+    assert r.status_code == 500
+    assert json.loads(r.body)["error"]["message"] == "boom"
+    assert "upstream 500" in log["error"], log
     assert "boom" in log["error"], log
     asyncio.run(engine.close())
 
@@ -2056,6 +2057,35 @@ def test_events_grouped_in_chronological_order(tmp_clean):
     assert [e["type"] for e in one] == ["error", "connect"], one
 
 
+def test_logs_include_loadcheck_events(tmp_clean, monkeypatch):
+    """探测事件随 /api/logs 按 rid 融合返回，不再有单独查询接口。"""
+    store = Store(make_settings(tmp_clean).data_dir)
+    asyncio.run(store.load())
+    for rid in ("r1", "r2"):
+        store.append_log_sync({"ts": "2026-01-01T10:00:02", "rid": rid,
+                               "status": 200, "key": "t", "channel": "c2",
+                               "model": "m", "endpoint": "openai_chat", "attempts": []})
+    for rid, outcome in (("r1", "busy"), ("r1", "ok"), ("r2", "busy")):
+        store.append_event_sync({"ts": "2026-01-01T10:00:00", "type": "loadcheck",
+                                 "rid": rid, "channel": "c1", "outcome": outcome,
+                                 "addr": "127.0.0.1:8000", "ms": 7})
+    store.append_event_sync({"ts": "2026-01-01T10:00:01", "type": "connect", "rid": "r1"})
+
+    client, _ = build_admin(tmp_clean, monkeypatch, MockUpstream())
+    resp = asyncio.run(client.get("/api/logs?limit=50"))
+    assert resp.status_code == 200
+    by_rid = {l["rid"]: l for l in resp.json()["logs"]}
+    r1_probes = by_rid["r1"]["loadcheck_events"]
+    assert {e["outcome"] for e in r1_probes} == {"busy", "ok"}, r1_probes
+    assert all(e["type"] == "loadcheck" for e in r1_probes), r1_probes
+    assert [e["outcome"] for e in by_rid["r2"]["loadcheck_events"]] == ["busy"]
+
+    # 独立事件接口只返回客户端事件，不再提供 loadcheck 查询
+    resp2 = asyncio.run(client.get("/api/log-events?kind=loadcheck"))
+    events = resp2.json()["events"]
+    assert [e["type"] for e in events] == ["connect"], events
+
+
 class AbortStream(httpx.AsyncByteStream):
     """先给一帧正常 SSE，随后模拟网卡故障（异常消息为空）。"""
 
@@ -2147,3 +2177,215 @@ def test_log_page_single_refresh_button():
     assert section.count(">刷新</button>") == 1, section.count(">刷新</button>")
     assert '@click="refreshLogsPage()"' in section
     assert "Promise.all([this.loadLogs(0), this.loadEvents()])" in html
+
+
+# ---------- 两次代理转发测试发现问题的回归 ----------
+def test_request_body_validation_returns_400(tmp_clean, monkeypatch):
+    """非法 JSON / 字段类型错误返回 400，不再 500 或被模型兜底成 200。"""
+    import app.admin_api as admin_api  # noqa: F401  (确保模块已加载，与 build_admin 一致)
+    mock = MockUpstream()
+    engine, store, _ = build_engine(tmp_clean, mock.handler)
+    configured_store_add(store, [dict(CH_A)])
+    settings = replace(make_settings(tmp_clean), admin_password="")
+
+    async def run():
+        async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=create_service_app(engine, store, settings)),
+                base_url="http://data",
+                headers={"Authorization": "Bearer sk-proxy-test"}) as c:
+            cases = await asyncio.gather(
+                c.post("/v1/chat/completions", content=b'{"model":',
+                       headers={"Content-Type": "application/json"}),
+                c.post("/v1/chat/completions", json={"model": "gpt-4o-mini",
+                       "messages": "hello"}),
+                c.post("/v1/chat/completions", json={"model": 123,
+                       "messages": [{"role": "user", "content": "hi"}]}),
+                c.post("/v1/chat/completions", json={"model": "gpt-4o-mini",
+                       "messages": [{"role": "user", "content": "hi"}], "stream": "yes"}),
+                c.post("/v1/messages", json={"model": "gpt-4o-mini",
+                       "messages": [{"role": "user", "content": "hi"}], "max_tokens": 8,
+                       "stream": 1}),
+                c.post("/v1/embeddings", json={"model": "gpt-4o-mini", "input": "x",
+                       "stream": 1}),
+            )
+            return cases
+
+    rs = asyncio.run(run())
+    assert all(r.status_code == 400 for r in rs), [r.status_code for r in rs]
+    for r in rs:
+        assert r.json()["error"]["type"] == "invalid_request_error"
+    # 合法请求仍返回 200（校验不过度）
+    asyncio.run(engine.close())
+
+
+def test_upstream_4xx_not_counted_as_breaker_failure(tmp_clean):
+    """上游 4xx 是请求侧错误，不应把健康渠道打进熔断；5xx 才计。"""
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(404, json={"error": {"message": "not found"}})
+
+    engine, store, sel = build_engine(tmp_clean, handler)
+    configured_store_add(store, [dict(CH_A)])
+
+    async def run():
+        results = []
+        for i in range(4):
+            r = await engine.proxy_chat(
+                "openai_chat",
+                {"model": "gpt-4o-mini",
+                 "messages": [{"role": "user", "content": f"m{i}"}]}, "t")
+            results.append(r.status_code)
+        return results, sel.is_cooling("a"), store.state.get("breakers", {})
+
+    codes, cooling, breakers = asyncio.run(run())
+    assert codes == [404] * 4, codes
+    assert not cooling, breakers
+    assert breakers.get("a", {}).get("fails", 0) == 0, breakers
+    asyncio.run(engine.close())
+
+
+def test_stream_http_error_no_done_and_client_status(tmp_clean):
+    """首帧后 httpx 异常（如 TCP 中断）：error 帧不带 [DONE]，日志区分两个状态码。"""
+    engine, store, _ = build_engine(tmp_clean, MockUpstream().stream_handler)
+    first = (b"data: " + json.dumps({
+        "id": "c1", "object": "chat.completion.chunk", "model": "gpt-4o-mini",
+        "choices": [{"index": 0, "delta": {"role": "assistant", "content": "Hel"},
+                     "finish_reason": None}],
+    }).encode() + b"\n\n")
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, stream=AbortStream(
+            first, httpx.RemoteProtocolError("peer closed connection")),
+            headers={"content-type": "text/event-stream"})
+
+    engine.client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+    async def run():
+        configured_store_add(store, [dict(CH_A)])
+        r = await engine.proxy_chat(
+            "openai_chat",
+            {"model": "gpt-4o-mini", "stream": True,
+             "messages": [{"role": "user", "content": "hi"}]},
+            "t", client="c", rid="ab-http")
+        out = b"".join([c.encode() if isinstance(c, str) else c
+                        async for c in r.body_iterator]).decode()
+        return out
+
+    out = asyncio.run(run())
+    assert "RemoteProtocolError" in out and '"error"' in out, out
+    assert "data: [DONE]" not in out, out
+    assert out.index("Hel") < out.index('"error"'), out
+    logs, _ = store.read_logs(rid="ab-http")
+    assert len(logs) == 1, logs
+    row = logs[0]
+    assert row["status"] == 502 and row["client_status"] == 200, row
+    events, _ = store.read_events(rid="ab-http")
+    err = next(e for e in events if e["type"] == "error")
+    assert err["status"] == 200 and err["upstream_status"] == 502, err
+    assert "客户端已收到 HTTP 200" in err["detail"], err
+    asyncio.run(engine.close())
+
+
+# ---------- 两次代理转发测试发现问题的回归 ----------
+def test_request_body_validation_returns_400(tmp_clean, monkeypatch):
+    """非法 JSON / 字段类型错误返回 400，不再 500 或被模型兜底成 200。"""
+    import app.admin_api as admin_api  # noqa: F401  (确保模块已加载，与 build_admin 一致)
+    mock = MockUpstream()
+    engine, store, _ = build_engine(tmp_clean, mock.handler)
+    configured_store_add(store, [dict(CH_A)])
+    settings = replace(make_settings(tmp_clean), admin_password="")
+
+    async def run():
+        async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=create_service_app(engine, store, settings)),
+                base_url="http://data",
+                headers={"Authorization": "Bearer sk-proxy-test"}) as c:
+            cases = await asyncio.gather(
+                c.post("/v1/chat/completions", content=b'{"model":',
+                       headers={"Content-Type": "application/json"}),
+                c.post("/v1/chat/completions", json={"model": "gpt-4o-mini",
+                       "messages": "hello"}),
+                c.post("/v1/chat/completions", json={"model": 123,
+                       "messages": [{"role": "user", "content": "hi"}]}),
+                c.post("/v1/chat/completions", json={"model": "gpt-4o-mini",
+                       "messages": [{"role": "user", "content": "hi"}], "stream": "yes"}),
+                c.post("/v1/messages", json={"model": "gpt-4o-mini",
+                       "messages": [{"role": "user", "content": "hi"}], "max_tokens": 8,
+                       "stream": 1}),
+                c.post("/v1/embeddings", json={"model": "gpt-4o-mini", "input": "x",
+                       "stream": 1}),
+            )
+            return cases
+
+    rs = asyncio.run(run())
+    assert all(r.status_code == 400 for r in rs), [r.status_code for r in rs]
+    for r in rs:
+        assert r.json()["error"]["type"] == "invalid_request_error"
+    # 合法请求仍返回 200（校验不过度）
+    asyncio.run(engine.close())
+
+
+def test_upstream_4xx_not_counted_as_breaker_failure(tmp_clean):
+    """上游 4xx 是请求侧错误，不应把健康渠道打进熔断；5xx 才计。"""
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(404, json={"error": {"message": "not found"}})
+
+    engine, store, sel = build_engine(tmp_clean, handler)
+    configured_store_add(store, [dict(CH_A)])
+
+    async def run():
+        results = []
+        for i in range(4):
+            r = await engine.proxy_chat(
+                "openai_chat",
+                {"model": "gpt-4o-mini",
+                 "messages": [{"role": "user", "content": f"m{i}"}]}, "t")
+            results.append(r.status_code)
+        return results, sel.is_cooling("a"), store.state.get("breakers", {})
+
+    codes, cooling, breakers = asyncio.run(run())
+    assert codes == [404] * 4, codes
+    assert not cooling, breakers
+    assert breakers.get("a", {}).get("fails", 0) == 0, breakers
+    asyncio.run(engine.close())
+
+
+def test_stream_http_error_no_done_and_client_status(tmp_clean):
+    """首帧后 httpx 异常（如 TCP 中断）：error 帧不带 [DONE]，日志区分两个状态码。"""
+    engine, store, _ = build_engine(tmp_clean, MockUpstream().stream_handler)
+    first = (b"data: " + json.dumps({
+        "id": "c1", "object": "chat.completion.chunk", "model": "gpt-4o-mini",
+        "choices": [{"index": 0, "delta": {"role": "assistant", "content": "Hel"},
+                     "finish_reason": None}],
+    }).encode() + b"\n\n")
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, stream=AbortStream(
+            first, httpx.RemoteProtocolError("peer closed connection")),
+            headers={"content-type": "text/event-stream"})
+
+    engine.client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+    async def run():
+        configured_store_add(store, [dict(CH_A)])
+        r = await engine.proxy_chat(
+            "openai_chat",
+            {"model": "gpt-4o-mini", "stream": True,
+             "messages": [{"role": "user", "content": "hi"}]},
+            "t", client="c", rid="ab-http")
+        out = b"".join([c.encode() if isinstance(c, str) else c
+                        async for c in r.body_iterator]).decode()
+        return out
+
+    out = asyncio.run(run())
+    assert "RemoteProtocolError" in out and '"error"' in out, out
+    assert "data: [DONE]" not in out, out
+    assert out.index("Hel") < out.index('"error"'), out
+    logs, _ = store.read_logs(rid="ab-http")
+    assert len(logs) == 1, logs
+    row = logs[0]
+    assert row["status"] == 502 and row["client_status"] == 200, row
+    events, _ = store.read_events(rid="ab-http")
+    err = next(e for e in events if e["type"] == "error")
+    assert err["status"] == 200 and err["upstream_status"] == 502, err
+    assert "客户端已收到 HTTP 200" in err["detail"], err
+    asyncio.run(engine.close())

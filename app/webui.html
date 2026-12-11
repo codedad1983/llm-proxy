@@ -11,7 +11,9 @@
   body{font-family:system-ui,"Microsoft YaHei",sans-serif;margin:0;background:#f6f7f9;color:#1f2937}
   .fallback{padding:14px 20px}
   table{border-collapse:collapse;width:100%}
-  th,td{border:1px solid #e5e7eb;padding:6px 8px;font-size:13px;text-align:left}
+  th,td{border:1px solid #e5e7eb;padding:6px 8px;font-size:13px;text-align:left;vertical-align:top;overflow-wrap:anywhere;word-break:normal}
+  /* 操作列按钮组可换行，单个按钮文字保持完整 */
+  td button{white-space:nowrap}
   button{cursor:pointer}
   [x-cloak]{display:none}
   /* 横向全部自适应窗口宽度 */
@@ -76,15 +78,15 @@
           <tr>
             <td x-text="c.name"></td>
             <td><span class="px-1.5 py-0.5 rounded text-xs bg-gray-100" x-text="c.protocol"></span></td>
-            <td class="w-full truncate" :title="c.base_url" x-text="c.base_url"></td>
-            <td class="w-full truncate" :title="(c.models||[]).join(', ')"><span class="text-xs" x-text="(c.models||[]).join(', ')"></span></td>
+            <td :title="c.base_url" x-text="c.base_url"></td>
+            <td :title="(c.models||[]).join(', ')"><span class="text-xs" x-text="(c.models||[]).join(', ')"></span></td>
             <td x-text="c.weight"></td>
             <td>
               <span x-show="c.enabled && !c.cooling" class="text-xs text-green-600">启用</span>
               <span x-show="c.enabled && c.cooling" class="text-xs text-orange-500">熔断冷却中</span>
               <span x-show="!c.enabled" class="text-xs text-gray-400">停用</span>
             </td>
-            <td class="whitespace-nowrap space-x-2">
+            <td class="space-x-2">
               <button class="text-xs text-blue-600" @click="testChannel(c.name)" x-text="testResults[c.name]?.testing?'测试中…':'测试'"></button>
               <button class="text-xs" @click="toggleChannel(c)" x-text="c.enabled?'停用':'启用'"></button>
               <button class="text-xs" @click="openChannelForm(c)">编辑</button>
@@ -201,7 +203,7 @@
             <td x-text="k.calls"></td>
             <td x-text="k.tokens"></td>
             <td><span :class="k.enabled?'text-green-600':'text-gray-400'" class="text-xs" x-text="k.enabled?'有效':'已吊销'"></span></td>
-            <td class="whitespace-nowrap space-x-2">
+            <td class="space-x-2">
               <button class="text-xs" @click="toggleKey(k)" x-text="k.enabled?'吊销':'恢复'"></button>
               <button class="text-xs text-red-500" @click="deleteKey(k.name)">删除</button>
             </td>
@@ -232,7 +234,7 @@
         <select x-model="logFilter.status" @change="loadLogs(0)" class="border rounded px-2 py-1">
           <option value="">全部状态</option><option value="200">200</option><option value="4xx">4xx</option><option value="5xx">5xx</option><option value="503">503 繁忙</option><option value="502">502 上游失败</option>
         </select>
-        <button @click="refreshLogsPage()" class="border rounded px-2 py-1" title="同时刷新调用日志与连接事件">刷新</button>
+        <button @click="refreshLogsPage()" class="border rounded px-2 py-1" title="同时刷新调用日志与客户端事件">刷新</button>
         <span class="text-xs text-gray-400" x-text="`共 ${logTotal} 条`"></span>
         <button @click="clearLogs()" class="ml-auto text-xs text-red-500">清空日志</button>
       </div>
@@ -248,7 +250,7 @@
         <tbody>
         <template x-for="(l,i) in logs" :key="l.rid+'_'+(l.phase||'')+'_'+(l.total_ms||0)">
           <tr>
-            <td class="text-xs whitespace-nowrap"><div x-text="l.ts"></div><div class="text-gray-400" x-text="l.rid||'-'"></div></td>
+            <td class="text-xs"><div x-text="l.ts"></div><div class="text-gray-400" x-text="l.rid||'-'"></div></td>
             <td class="text-xs" x-text="l.key"></td>
             <td class="text-xs" x-text="l.endpoint"></td>
             <td class="text-xs" x-text="l.model"></td>
@@ -257,11 +259,15 @@
             <td class="text-xs"><span x-show="l.phase==='streaming'" class="text-blue-600">转发中</span><span x-show="l.phase!=='streaming'" :class="l.status===200?'text-green-600':'text-red-500'" x-text="l.status"></span></td>
             <td class="text-xs" x-text="(l.phase==='streaming'?'已用 ':'')+l.total_ms+'ms'"></td>
             <td class="text-xs" x-text="(l.usage&&l.usage.total_tokens)||0"></td>
-            <td class="text-xs w-full" :title="logDetail(l)">
-              <!-- 错误原因优先展示：503/502 的 rl.error 现在与客户端看到的一致 -->
-              <div class="text-red-600 break-all" x-show="l.error" x-text="'✗ '+l.error"></div>
-              <div class="truncate" x-text="(l.attempts||[]).map(a=>`${a.addr||a.channel}:${a.outcome}${a.error?'('+a.error.slice(0,60)+')':''}`).join(' → ') || '—'"></div>
-              <div class="text-blue-600 truncate" x-show="l.client||l.session_prev" x-text="logAffinity(l)"></div>
+            <td class="text-xs" :title="logDetail(l)">
+              <!-- 红色只显示失败主因；探测过程/跳过说明已由下方灰色行承载，不再重复 -->
+              <div class="text-red-600 break-all" x-show="l.error||l.client_error" x-text="'✗ '+(l.client_error||l.error)"></div>
+              <div x-text="(l.attempts||[]).map(a=>`${a.addr||a.channel}:${a.outcome}${a.error?'('+a.error.slice(0,60)+')':''}`).join(' → ') || '—'"></div>
+              <!-- 负载探测事件按 rid 融合进来，不再单独提供查看入口 -->
+              <template x-for="(e,ei) in (l.loadcheck_events||[])" :key="(e.ts||'')+'_'+(e.channel||'')+'_'+ei">
+                <div class="text-gray-500" x-text="loadcheckText(e)"></div>
+              </template>
+              <div class="text-blue-600" x-show="l.client||l.session_prev" x-text="logAffinity(l)"></div>
               <div class="text-orange-500" x-show="l.dropped" x-text="'丢弃: '+l.dropped"></div>
               <div class="text-purple-600" x-show="l.disconnect" x-text="l.disconnect"></div>
               <div class="text-gray-400" x-show="l.loadcheck_skipped&&l.loadcheck_skipped.length" x-text="'探测跳过: '+l.loadcheck_skipped.join(', ')"></div>
@@ -278,32 +284,26 @@
       </div>
 
       <!-- 客户端连接/断开事件（独立日志，与请求日志通过 rid 关联）。
-           展开时占据剩余高度（与调用日志 2:3 分配），列表在面板内部滚动 -->
+           负载探测事件已按 rid 融合进上方轨迹列，此处只展示客户端事件 -->
       <div class="border rounded bg-white" :class="showEvents ? 'logs-events' : 'shrink0'">
         <button class="w-full text-left px-3 py-2 text-sm font-bold flex items-center gap-2 shrink0"
                 @click="showEvents=!showEvents; if(showEvents) loadEvents()">
           <span x-text="showEvents?'▾':'▸'"></span>
-          <span x-text="eventKind==='client'?'客户端连接 / 断开事件':'负载探测记录'"></span>
-          <span class="text-xs font-normal text-blue-600 underline"
-                @click.stop="switchEventKind(eventKind==='client'?'loadcheck':'client')"
-                x-text="eventKind==='client'?'查看负载探测记录':'返回客户端事件'"></span>
+          <span>客户端连接 / 断开事件</span>
           <span class="ml-auto text-xs font-normal text-gray-400" x-text="`共 ${logEvents.length} 条（最新在前）`"></span>
         </button>
         <div x-show="showEvents" class="px-3 pb-3 logs-events-list">
-          <div class="text-xs text-gray-500 mb-1" x-show="eventKind==='client'">connect=请求到达 · done=正常完成 · disconnect=客户端提前断开 · error=异常（含上游断流 / 5xx）</div>
-          <div class="text-xs text-gray-500 mb-1" x-show="eventKind==='loadcheck'">loadcheck=选渠道前的负载探测，单独记录，不属于客户端连接事件（ok=通过 · busy=忙跳过）</div>
+          <div class="text-xs text-gray-500 mb-1">connect=请求到达 · done=正常完成 · disconnect=客户端提前断开 · error=异常（含上游断流 / 5xx）</div>
           <template x-for="(e,i) in logEvents" :key="(e.rid||'')+'_'+e.type+'_'+e.ts+'_'+i">
             <div class="text-xs flex gap-2 py-0.5 border-b border-gray-100">
               <span class="text-gray-400" x-text="e.ts"></span>
-              <span :class="e.type==='disconnect'||e.type==='error'?'text-red-600':(e.type==='loadcheck'?'text-gray-500':'text-green-700')"
+              <span :class="e.type==='disconnect'||e.type==='error'?'text-red-600':'text-green-700'"
                     x-text="e.type"></span>
               <span class="text-gray-600" x-text="e.client"></span>
               <span x-text="e.method+' '+e.path"></span>
-              <span x-show="eventKind==='loadcheck'" x-text="(e.channel||'')+(e.addr?(' '+e.addr):'')"></span>
+              <span x-show="e.channel" x-text="e.channel || e.addr || ''"></span>
               <span class="text-blue-600" x-text="e.rid"></span>
-              <span class="text-gray-500" x-text="eventKind==='loadcheck'
-                ? ((e.outcome||'')+(e.ms!=null?(' · '+e.ms+'ms'):'')+(e.detail?(' · '+e.detail):''))
-                : (e.detail|| (e.status?('HTTP '+e.status+' · '+e.ms+'ms'):''))"></span>
+              <span class="text-gray-500" x-text="e.detail|| (e.status?('HTTP '+e.status+' · '+e.ms+'ms'):'')"></span>
             </div>
           </template>
           <div x-show="!logEvents.length" class="text-xs text-gray-400 py-3">暂无事件</div>
@@ -333,13 +333,13 @@
         <tbody>
         <template x-for="p in cluster.peers" :key="p.addr">
           <tr>
-            <td class="truncate" :title="p.addr" x-text="p.addr"></td>
-            <td class="truncate" :title="p.note" x-text="p.note"></td>
+            <td :title="p.addr" x-text="p.addr"></td>
+            <td :title="p.note" x-text="p.note"></td>
             <td>
               <span x-show="p.enabled" class="text-xs text-green-600">启用</span>
               <span x-show="!p.enabled" class="text-xs text-gray-400">停用</span>
             </td>
-            <td class="whitespace-nowrap space-x-2">
+            <td class="space-x-2">
               <button class="text-xs text-blue-600" @click="pullPeer(p.addr)" :disabled="cluster.busy">拉取</button>
               <button class="text-xs text-blue-600" @click="pushPeer(p.addr)" :disabled="cluster.busy">推送</button>
               <button class="text-xs text-gray-600" @click="openClusterForm(p)">编辑</button>
@@ -460,7 +460,7 @@ function app(){
     lcTest:{running:false, result:null},
     logs:[], logTotal:0, logOffset:0, logDates:[],
     logFilter:{date:'', channel:'', key:'', status:''},
-    logEvents:[], showEvents:false, eventKind:'client',
+    logEvents:[], showEvents:false,
     pg:{endpoint:'openai_chat', key:'', model:'', models:[], customModel:'',
        stream:true, raw:false, prompt:'', output:'', rawText:'', running:false, error:false},
     cluster:{peers:[], syncEnabled:false, result:'', busy:false,
@@ -666,11 +666,20 @@ function app(){
         +(l.session_prev_channel?'→'+l.session_prev_channel:'')
         +(l.session_backtrack?` 回溯${l.session_backtrack}层`:'')
         +` 链哈希 ${(l.session_prev||'').slice(0,8)}→${(l.session_full||'').slice(0,8)}`);
+      else if(['openai_chat','anthropic_messages','openai_responses'].includes(l.endpoint))
+        p.push('亲和 无消息链，跳过亲和');
       return p.join(' | ');
+    },
+    loadcheckText(e){
+      const outcome = e.outcome==='ok'?'通过':(e.outcome==='busy'?'忙跳过':(e.outcome||''));
+      const target = e.channel || e.addr || '';
+      const detail = e.detail?(' · '+String(e.detail).slice(0,120)):'';
+      return `探测 ${target} ${outcome}${e.ms!=null?(' · '+e.ms+'ms'):''}${detail}`;
     },
     logDetail(l){
       const a=(l.attempts||[]).map(x=>`${x.addr||x.channel}:${x.outcome}${x.error?'('+x.error+')':''}`).join(' → ');
-      return [l.error?'错误: '+l.error:'', a, this.logAffinity(l),
+      const probes=(l.loadcheck_events||[]).map(e=>this.loadcheckText(e));
+      return [l.error?'错误: '+l.error:'', a, ...probes, this.logAffinity(l),
               l.dropped?'丢弃: '+l.dropped:'', l.disconnect||'',
               l.loadcheck_skipped&&l.loadcheck_skipped.length?'探测跳过: '+l.loadcheck_skipped.join(', '):'']
              .filter(Boolean).join('\n');
@@ -680,12 +689,8 @@ function app(){
       await Promise.all([this.loadLogs(0), this.loadEvents()]);
     },
     async loadEvents(){
-      const d=await (await this.api('/api/log-events?limit=100&kind='+this.eventKind)).json();
+      const d=await (await this.api('/api/log-events?limit=100')).json();
       this.logEvents=d.events;
-    },
-    async switchEventKind(kind){
-      this.eventKind=kind;
-      await this.loadEvents();
     },
     async loadLogs(offset){
       this.logOffset=offset;

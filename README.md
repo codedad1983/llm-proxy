@@ -132,13 +132,16 @@ channels:
 - 会话粘性命中时**跳过探测**（保持期间零开销）
 - **连接失败自动重试**：连不上/超时会在总预算内重试（默认 10 秒，`LLM_PROXY_LOAD_CHECK_RETRY_BUDGET` 可调，设 0 关闭）。单次超时自动收缩到剩余预算，退避间隔递增；重试次数与耗时写入日志明细
 - 正则不匹配 = 上游明确「忙」：**不重试**，立即跳过该渠道、不计熔断、不消耗重试预算
+- 上游返回 4xx（请求错误/限流）同样**不计入熔断**：它是请求侧问题而非渠道故障，只有 5xx 与网络/超时/流故障才让渠道进入冷却
+- **上游 HTTP 响应原样透传**：每次转发只命中一个渠道，一旦拿到上游响应（含 4xx/5xx），状态码、响应体与关键响应头（`Content-Type`、`Retry-After`、`WWW-Authenticate` 等）直接交还客户端；代理只在网络错误/超时/首帧前断流时合成 `502`，在零真实转发且全部探测判忙时合成 `503`
+- 数据面对 `/v1/*` 请求体做类型校验：非法 JSON、`model` 非字符串、`messages` 非数组或元素非对象、`stream` 非布尔，一律返回 `400 invalid_request_error`，不再透传成 500 或被误当未知模型兜底
 - **所有候选都不匹配** → `503` + `Retry-After` 响应头，客户端 SDK 自动等待重试
 - 不配置 `load_check` 的渠道行为不变；WebUI 渠道表单可配置并「立即测试探测」
 
 ## 测试
 
 ```bash
-python -m pytest tests/ -v          # 76 项端到端：负载/重试/熔断/会话粘性/协议转换/流式/负载探测/模型兜底/热加载/集群同步/环境变量前缀/Playground
+python -m pytest tests/ -v          # 84 项端到端：负载/重试/熔断/会话粘性/协议转换/流式/负载探测/模型兜底/热加载/集群同步/环境变量前缀/Playground/请求体校验/断流状态码/上游响应透传
 python tools/mock_upstream.py 9099  # 起一个 mock 上游做手工联调（含 /load 探测端点）
 ```
 
@@ -156,7 +159,7 @@ data/
   logs/events-YYYY-MM-DD.jsonl  连接事件（connect/done/disconnect/stream_close/error，与调用日志同 rid）
 ```
 
-连接事件中的 `error` 覆盖两类失败：上游返回 5xx，以及首帧后流式响应中途断流（此时 HTTP 状态已锁定 200，失败只体现在 SSE 错误帧里）。流式结束会校验上游是否给出 `finish_reason` / `usage` / `[DONE]`（Anthropic 为 `message_delta` / `message_stop`）：直接 EOF 且无任何收尾信号视为异常中止，不再补发 `[DONE]` 或正常终止帧，改为发送 SSE error 帧，并在调用日志的 `error` 字段与连接事件中标注。每条流还会写一条 `stream_close` 事件，记录 `close_reason`（normal / upstream_abort / stream_error / client_disconnect）、`chunks`、`last_chunk_ms`、`idle_before_close_ms`、`channel`、`model`、`last_frame`，便于区分网络断连与上游自行停止。上游连接默认启用 TCP keepalive（60s 空闲后 10s 间隔、3 次失败），可用环境变量关闭或调参。流式请求在首帧成功时、非流式请求在发出上游请求前，即写一条 `phase=streaming` 的日志快照（含已确定的渠道与会话亲和信息），结束后再写 `phase=done` 的最终记录；日志页对同一 rid 只展示最新一条，进行中的请求状态列显示「转发中」、耗时列显示已耗时，无需等请求完成即可看到转发去向。日志页激活时每 2.5 秒静默刷新列表与事件（面板展开时）；顶部「刷新」会同时刷新调用日志与连接事件。事件面板按时间倒序展示（最新在前）；同一时间戳内 done/error/disconnect/stream_close 等终止事件在上、connect 起始事件在下。连接事件的 `error.detail` 只写真实失败原因，不含负载探测字样（客户端响应体仍保留完整文案）。负载探测单独写一条 `loadcheck` 事件（渠道、地址、通过/忙、明细、耗时），默认不出现在客户端连接事件面板；点事件面板标题里的「查看负载探测记录」切换查看（API：`/api/log-events?kind=loadcheck`）。调用日志的 `error` 主因始终是真实失败，探测明细只作末尾「`| 探测明细:`」附注（独立字段 `loadcheck_detail`），不会冒充失败原因。调用日志轨迹列显示各次尝试的上游服务器 IP:PORT（从 `base_url` 解析），渠道列显示渠道名，两者区分。
+连接事件中的 `error` 覆盖两类失败：上游返回 5xx，以及首帧后流式响应中途断流（此时 HTTP 状态已锁定 200，失败只体现在 SSE 错误帧里）。流式结束会校验上游是否给出 `finish_reason` / `usage` / `[DONE]`（Anthropic 为 `message_delta` / `message_stop`）：直接 EOF 且无任何收尾信号，或首帧后 TCP 中断（`RemoteProtocolError` 等）视为异常中止，一律不再补发 `[DONE]` 或正常终止帧，改为发送 SSE error 帧，并在调用日志的 `error` 字段与连接事件中标注。断流时调用日志用两个字段分别表示：`status=502` 是转发结果（供日志页筛选失败），`client_status=200` 是客户端实际收到的状态码；连接事件的 `error.status` 同样记 200，`error.upstream_status` 记 502，避免「标 502 却说客户端已收到 200」的矛盾。每条流还会写一条 `stream_close` 事件，记录 `close_reason`（normal / upstream_abort / stream_error / client_disconnect）、`chunks`、`last_chunk_ms`、`idle_before_close_ms`、`channel`、`model`、`last_frame`，便于区分网络断连与上游自行停止。上游连接默认启用 TCP keepalive（60s 空闲后 10s 间隔、3 次失败），可用环境变量关闭或调参。流式请求在首帧成功时、非流式请求在发出上游请求前，即写一条 `phase=streaming` 的日志快照（含已确定的渠道与会话亲和信息），结束后再写 `phase=done` 的最终记录；日志页对同一 rid 只展示最新一条，进行中的请求状态列显示「转发中」、耗时列显示已耗时，无需等请求完成即可看到转发去向。日志页激活时每 2.5 秒静默刷新列表与事件（面板展开时）；顶部「刷新」会同时刷新调用日志与连接事件。事件面板按时间倒序展示（最新在前）；同一时间戳内 done/error/disconnect/stream_close 等终止事件在上、connect 起始事件在下。连接事件的 `error.detail` 只写真实失败原因，不含负载探测字样（客户端响应体仍保留完整文案）。负载探测单独写一条 `loadcheck` 事件（渠道、地址、通过/忙、明细、耗时），不出现在客户端连接事件面板；`/api/logs` 按当前页日志的 rid 直接把这些事件并入每条日志的 `loadcheck_events`，前端在轨迹列显示，不再单独请求。调用日志的 `error` 主因始终是真实失败，探测明细只作末尾「`| 探测明细:`」附注（独立字段 `loadcheck_detail`），不会冒充失败原因。调用日志轨迹列显示各次尝试的上游服务器 IP:PORT（从 `base_url` 解析），渠道列显示渠道名，两者区分。
 
 手工修改 `config.yaml` 后，下一次请求（管理面或数据面）会自动检测文件变化并重载，渠道页点「↻ 刷新」即可看到最新值。编辑过程中的非法 YAML 会被忽略并保留内存中的有效配置，修好后无需重启即自动生效。
 

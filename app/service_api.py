@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import json
 import re
 import time
 import uuid
@@ -109,6 +110,40 @@ def create_service_app(engine: ProxyEngine, store: Store,
         return (getattr(request.state, "client", "") or "",
                 getattr(request.state, "rid", "") or "")
 
+    def invalid(message: str) -> JSONResponse:
+        """统一的客户端请求体错误：400 + OpenAI 风格 error 体。"""
+        return JSONResponse(
+            {"error": {"message": message, "type": "invalid_request_error"}},
+            status_code=400)
+
+    async def parse_body(request: Request) -> tuple[dict | None, JSONResponse | None]:
+        """解析并校验 JSON 请求体，非法 JSON / 字段类型错误返回 400。
+
+        只校验代理转发必需的顶层字段类型，不限制具体取值：
+        - 顶层必须是 object
+        - model 若有必须是字符串（否则被当未知模型兜底，掩盖客户端错误）
+        - messages 若有必须是数组，且元素为 object（否则 chain_hashes 崩溃 500）
+        - stream 若有必须是 bool
+        """
+        try:
+            body = await request.json()
+        except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
+            return None, invalid("invalid JSON in request body")
+        if not isinstance(body, dict):
+            return None, invalid("request body must be a JSON object")
+        if "model" in body and body["model"] is not None \
+                and not isinstance(body["model"], str):
+            return None, invalid("model must be a string")
+        if "messages" in body and body["messages"] is not None:
+            msgs = body["messages"]
+            if not isinstance(msgs, list):
+                return None, invalid("messages must be a list")
+            if any(not isinstance(m, dict) for m in msgs):
+                return None, invalid("each message must be an object")
+        if "stream" in body and not isinstance(body["stream"], bool):
+            return None, invalid("stream must be a boolean")
+        return body, None
+
     def auth(request: Request) -> tuple[str, JSONResponse | None]:
         """校验虚拟 Key，返回 (key_name, error)。"""
         api_key = ""
@@ -148,7 +183,9 @@ def create_service_app(engine: ProxyEngine, store: Store,
         key_name, err = auth(request)
         if err:
             return err
-        body = await request.json()
+        body, err = await parse_body(request)
+        if err:
+            return err
         return await engine.proxy_chat("openai_chat", body, key_name,
                                    client=ctx(request)[0], rid=ctx(request)[1])
 
@@ -157,7 +194,9 @@ def create_service_app(engine: ProxyEngine, store: Store,
         key_name, err = auth(request)
         if err:
             return err
-        body = await request.json()
+        body, err = await parse_body(request)
+        if err:
+            return err
         return await engine.proxy_chat("anthropic_messages", body, key_name,
                                    client=ctx(request)[0], rid=ctx(request)[1])
 
@@ -166,14 +205,19 @@ def create_service_app(engine: ProxyEngine, store: Store,
         key_name, err = auth(request)
         if err:
             return err
-        return await engine.count_tokens(await request.json(), key_name)
+        body, err = await parse_body(request)
+        if err:
+            return err
+        return await engine.count_tokens(body, key_name)
 
     @app.post("/v1/responses")
     async def responses(request: Request):
         key_name, err = auth(request)
         if err:
             return err
-        body = await request.json()
+        body, err = await parse_body(request)
+        if err:
+            return err
         return await engine.proxy_chat("openai_responses", body, key_name,
                                    client=ctx(request)[0], rid=ctx(request)[1])
 
@@ -182,7 +226,10 @@ def create_service_app(engine: ProxyEngine, store: Store,
         key_name, err = auth(request)
         if err:
             return err
-        return await engine.proxy_embeddings(await request.json(), key_name,
+        body, err = await parse_body(request)
+        if err:
+            return err
+        return await engine.proxy_embeddings(body, key_name,
                                          client=ctx(request)[0], rid=ctx(request)[1])
 
     # ---------- 跨实例配置同步（Bearer LLM_PROXY_CLUSTER_SYNC_TOKEN） ----------

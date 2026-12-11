@@ -250,7 +250,8 @@ class Store:
             pass  # 事件日志失败绝不影响请求处理
 
     def read_events(self, date: str | None = None, limit: int = 200,
-                    rid: str | None = None, kind: str = "client") -> tuple[list[dict], int]:
+                    rid: str | None = None, rids: list[str] | None = None,
+                    kind: str = "client") -> tuple[list[dict], int]:
         """按时间倒序读取事件；同一时间戳内终止事件在前、connect 起始事件在后。
 
         事件面板需求：最新事件在最上。若 connect/done 落在同一秒（秒级 ts），
@@ -259,7 +260,8 @@ class Store:
 
         kind="client"（默认）只返回 connect/done/error/disconnect/stream_close；
         kind="loadcheck" 只返回负载探测事件，两者分开，避免探测信息混进
-        客户端连接事件面板。
+        客户端连接事件面板。rids 用于按一页日志的 rid 批量取回探测事件，
+        由前端融合进对应行的轨迹列。
         """
         files = sorted(self.logs_dir.glob("events-*.jsonl"), reverse=True)
         if date:
@@ -273,6 +275,8 @@ class Store:
                     continue
                 if rid and r.get("rid") != rid:
                     continue
+                if rids and r.get("rid") not in rids:
+                    continue
                 is_probe = r.get("type") == "loadcheck"
                 if kind == "loadcheck" and not is_probe:
                     continue
@@ -284,6 +288,16 @@ class Store:
         rows.sort(key=lambda r: (r.get("ts", ""), 1 if r.get("type") in terminal else 0),
                   reverse=True)
         return rows[:limit], len(rows)
+
+    def loadchecks_by_rids(self, rids: list[str]) -> dict[str, list[dict]]:
+        """按 rid 汇总负载探测事件，供 /api/logs 直接融合进日志行。"""
+        if not rids:
+            return {}
+        events, _ = self.read_events(kind="loadcheck", rids=rids, limit=5000)
+        grouped: dict[str, list[dict]] = {}
+        for e in events:
+            grouped.setdefault(e.get("rid", ""), []).append(e)
+        return grouped
 
     def read_logs(self, date: str | None = None, limit: int = 200,
                   offset: int = 0, channel: str | None = None,

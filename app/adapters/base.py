@@ -18,12 +18,35 @@ import httpx
 
 
 class UpstreamError(Exception):
-    """上游返回非 2xx（携带状态码与文本，供重试决策与日志）。"""
+    """上游错误（携带状态码与文本，供重试决策与日志）。"""
 
     def __init__(self, status_code: int, text: str):
         super().__init__(f"upstream {status_code}: {text[:300]}")
         self.status_code = status_code
         self.text = text
+
+
+class UpstreamResponseError(UpstreamError):
+    """真实收到上游 HTTP 非 2xx 响应。
+
+    与代理侧合成的 UpstreamError（超时、流中断等）区分：只有本类才能把
+    状态码/响应体/关键响应头原样透传给客户端。
+    """
+
+    def __init__(self, status_code: int, text: str, content: bytes,
+                 headers: dict[str, str] | None = None):
+        super().__init__(status_code, text)
+        self.content = content
+        self.headers = headers or {}
+
+    @property
+    def passthrough_headers(self) -> dict[str, str]:
+        """只透传对客户端有意义的响应头，避免泄露上游内部 header。"""
+        allowed = ("content-type", "retry-after", "www-authenticate",
+                   "x-request-id", "x-ratelimit-limit", "x-ratelimit-remaining",
+                   "x-ratelimit-reset")
+        lower = {k.lower(): v for k, v in self.headers.items()}
+        return {k: lower[k] for k in allowed if k in lower}
 
 
 @dataclass

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from .anthropic import AnthropicAdapter
-from .base import RequestSpec, UpstreamAdapter, UpstreamError
+from .base import RequestSpec, UpstreamAdapter, UpstreamError, UpstreamResponseError
 from .gemini import GeminiAdapter
 from .ollama import OllamaAdapter
 from .openai_compat import OpenAICompatAdapter
@@ -22,4 +22,5 @@ def get_adapter(protocol: str) -> UpstreamAdapter:
     return adapter
 
 
-__all__ = ["get_adapter", "UpstreamAdapter", "UpstreamError", "RequestSpec"]
+__all__ = ["get_adapter", "UpstreamAdapter", "UpstreamError",
+           "UpstreamResponseError", "RequestSpec"]

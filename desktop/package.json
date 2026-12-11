@@ -1,7 +1,7 @@
 {
   "name": "llm-proxy-desktop",
   "productName": "LLM Proxy Desktop",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "LLM Proxy 桌面版",
   "main": "main.js",
   "author": "codedad1983",
@@ -22,17 +22,48 @@
   "build": {
     "appId": "com.codedad.llmproxy",
     "productName": "LLM Proxy Desktop",
-    "directories": { "output": "dist-electron" },
-    "files": ["main.js", "preload.js", "package.json"],
+    "directories": {
+      "output": "dist-electron"
+    },
+    "files": [
+      "main.js",
+      "preload.js",
+      "package.json"
+    ],
     "extraResources": [
-      { "from": "../main.py", "to": "app/main.py" },
-      { "from": "../app", "to": "app/app" },
-      { "from": "../requirements.txt", "to": "app/requirements.txt" },
-      { "from": "python", "to": "python", "filter": ["**/*"] },
-      { "from": "build/icon-tray.png", "to": "icon-tray.png" }
+      {
+        "from": "../main.py",
+        "to": "app/main.py"
+      },
+      {
+        "from": "../app",
+        "to": "app/app"
+      },
+      {
+        "from": "../requirements.txt",
+        "to": "app/requirements.txt"
+      },
+      {
+        "from": "python",
+        "to": "python",
+        "filter": [
+          "**/*"
+        ]
+      },
+      {
+        "from": "build/icon-tray.png",
+        "to": "icon-tray.png"
+      }
     ],
     "win": {
-      "target": [{ "target": "nsis", "arch": ["x64"] }],
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
       "executableName": "llm-proxy-desktop"
     },
     "nsis": {
@@ -48,7 +79,19 @@
       "include": "build/installer.nsh",
       "warningsAsErrors": false
     },
-    "linux": { "target": ["AppImage", "deb"], "category": "Development", "maintainer": "codedad1983 <codedad1983@gmail.com>" },
-    "mac": { "target": ["dmg"], "category": "public.app-category.developer-tools" }
+    "linux": {
+      "target": [
+        "AppImage",
+        "deb"
+      ],
+      "category": "Development",
+      "maintainer": "codedad1983 <codedad1983@gmail.com>"
+    },
+    "mac": {
+      "target": [
+        "dmg"
+      ],
+      "category": "public.app-category.developer-tools"
+    }
   }
 }

@@ -25,7 +25,7 @@ import httpx
 from fastapi import Response
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from .adapters import UpstreamError, get_adapter
+from .adapters import UpstreamError, UpstreamResponseError, get_adapter
 from .adapters.base import (
     ABORT_REASON_KEY,
     STREAM_ABORT_MSG,
@@ -98,7 +98,8 @@ class RequestLog:
     model: str
     stream: bool
     attempts: list[Attempt] = field(default_factory=list)
-    status: int = 0
+    status: int = 0                # 转发结果状态码（失败记 502/503，用于日志筛选）
+    client_status: int = 0         # 客户端实际收到的 HTTP 状态（流式首帧后锁定 200）
     total_ms: int = 0
     usage: dict = field(default_factory=dict)
     session_bound: str | None = None
@@ -133,7 +134,9 @@ class RequestLog:
             "ts": self.ts, "rid": self.rid, "key": self.key,
             "endpoint": self.endpoint, "model": self.model, "stream": self.stream,
             "channel": ch,
-            "status": self.status, "total_ms": self.total_ms,
+            "status": self.status,
+            "client_status": self.client_status or self.status,
+            "total_ms": self.total_ms,
             "usage": self.usage, "session": self.session_bound,
             "dropped": self.dropped, "error": self.error[:300],
             "client_error": self.client_error[:300],
@@ -217,6 +220,16 @@ def _retryable(e: Exception) -> bool:
     return status in RETRYABLE_STATUS
 
 
+def _is_channel_fault(e: Exception) -> bool:
+    """是否计入渠道熔断：4xx 是请求/限流问题，不代表渠道故障（忙 ≠ 故障）。
+
+    只有 5xx 与网络/超时/流故障才让渠道进入冷却，避免一个上游 400/404
+    把健康渠道打进熔断。无 status_code 的异常（httpx 网络错误等）按故障计。
+    """
+    status = getattr(e, "status_code", 0)
+    return not (400 <= status < 500)
+
+
 def _sse_error(endpoint_name: str, message: str, *, done: bool = True) -> str:
     if endpoint_name == "anthropic_messages":
         return ("event: error\ndata: " + dumps(
@@ -295,7 +308,8 @@ class ProxyEngine:
         resp = await self.client.request(spec.method, spec.url, headers=spec.headers,
                                          json=spec.json, timeout=timeout)
         if resp.status_code >= 400:
-            raise UpstreamError(resp.status_code, resp.text)
+            raise UpstreamResponseError(resp.status_code, resp.text,
+                                        resp.content, dict(resp.headers))
         return resp.json()
 
     async def _open_stream(self, ch: dict, spec) -> httpx.Response:
@@ -307,7 +321,9 @@ class ProxyEngine:
         if resp.status_code >= 400:
             body = await resp.aread()
             await resp.aclose()
-            raise UpstreamError(resp.status_code, body.decode("utf-8", "replace"))
+            raise UpstreamResponseError(resp.status_code,
+                                        body.decode("utf-8", "replace"),
+                                        body, dict(resp.headers))
         return resp
 
     async def _pick_with_loadcheck(self, candidates: list[dict], tried: set[str],
@@ -395,6 +411,8 @@ class ProxyEngine:
 
         tried: set[str] = set()
         last_err = ""
+        last_response_error: UpstreamResponseError | None = None
+        last_error_channel: str | None = None
         rl._sh = full_hash  # 供流式响应结束时绑定会话使用
         attempts_used = 0          # 真实转发尝试数（消耗重试预算）
         while attempts_used <= max_retries:
@@ -452,13 +470,30 @@ class ProxyEngine:
                 ms = int((time.time() - a_start) * 1000)
                 rl.attempts.append(Attempt(name, ms, "fail", _exc_text(e)[:200],
                                            addr=_server_addr(ch)))
-                self.selector.on_failure(name)
+                if _is_channel_fault(e):
+                    self.selector.on_failure(name)
                 last_err = _exc_text(e)[:300]
+                if isinstance(e, UpstreamResponseError):
+                    last_response_error = e
+                    last_error_channel = name
                 if not _retryable(e):
                     break
                 continue
 
         self._persist_sessions()
+        # 已经拿到上游 HTTP 响应：无论成功与否都属于"上游的权威反馈"，
+        # 原样把状态码/响应体/关键响应头交还客户端；只有从未收到响应
+        # （网络错误、超时、流中断、全忙）才由代理合成 502/503。
+        if last_response_error is not None:
+            er = last_response_error
+            skip_note = (f" (load-check skipped: {', '.join(rl.loadcheck_skips)})"
+                         if rl.loadcheck_skips else "")
+            probe_note = (f" | 探测明细: {rl.loadcheck_detail}"
+                          if rl.loadcheck_detail else "")
+            rl.error = f"upstream {er.status_code}: {er.text[:200]}{skip_note}{probe_note}"
+            rl.client_error = er.text[:300]
+            return self._finish(rl, dropped, self._upstream_error_response(
+                er, dropped, last_error_channel))
         # 全部候选都未通过负载探测正则（无任何真实转发）→ 让客户端等待
         skips = rl.loadcheck_skips
         if attempts_used == 0 and skips:
@@ -576,11 +611,14 @@ class ProxyEngine:
             except (UpstreamStreamError, httpx.HTTPError) as e:
                 err_msg = _exc_text(e)
                 close_meta.update(close_reason="stream_error", exception=type(e).__name__)
-                yield _sse_error(endpoint.name, f"upstream stream aborted: {err_msg}")
+                # 首帧已发、状态码锁定 200：异常中止不能补 [DONE]，否则客户端
+                # 会把半截回复当完整结果（与 abort 分支一致）。
+                yield _sse_error(endpoint.name, f"upstream stream aborted: {err_msg}",
+                                 done=False)
             except Exception as e:  # noqa: BLE001
                 err_msg = _exc_text(e)
                 close_meta.update(close_reason="stream_error", exception=type(e).__name__)
-                yield _sse_error(endpoint.name, f"stream aborted: {err_msg}")
+                yield _sse_error(endpoint.name, f"stream aborted: {err_msg}", done=False)
             finally:
                 await resp.aclose()
                 if err_msg:
@@ -611,7 +649,11 @@ class ProxyEngine:
                     raise  # generator 关闭语义必须保留，不能吞
             finally:
                 rl.phase = "done"   # 覆盖首帧快照：同一 rid 读取时只保留这条最终结果
+                # 首帧一旦发出，客户端拿到的就是 200（HTTP 状态码已锁定）；
+                # 而转发本身失败要记成 502 供日志筛选。两个维度分开存，
+                # 避免「status=502 但 detail 说 HTTP 200 已发出」自相矛盾。
                 rl.status = 200 if not usage_ref.get("error") else 502
+                rl.client_status = 200   # 流式响应体一旦开始消费即为 200
                 rl.total_ms = int((time.time() - t0) * 1000)
                 u = usage_ref.get("usage")
                 if isinstance(u, dict):
@@ -639,15 +681,18 @@ class ProxyEngine:
                 if rl.error:
                     close_event["error"] = rl.error[:300]
                 self.store.append_event_sync(close_event)
-                # 首帧已经发出，状态码锁死 200；上游中途断流只能靠 SSE error 帧
-                # 告诉客户端。连接事件同样要补一条 error，否则事件面板只看到
-                # connect/done，排查时误以为上游一切正常。
+                # 首帧已经发出，客户端收到 200，转发结果记为 502（rl.status）。
+                # 上游中途断流只能靠 SSE error 帧告诉客户端；连接事件同样补一条
+                # error，否则事件面板只看到 connect/done，误以为上游一切正常。
+                # status 用客户端实际收到的 200，与文案一致；转发结果另记
+                # upstream_status=502，两个维度都可在事件里查到。
                 if rl.error:
                     self.store.append_event_sync({
                         **close_event,
                         "type": "error",
-                        "detail": f"上游流中断（HTTP 200 已发出）: {rl.error[:300]}",
-                        "status": rl.status, "ms": rl.total_ms,
+                        "detail": f"上游流中断（客户端已收到 HTTP 200）: {rl.error[:300]}",
+                        "status": rl.client_status, "upstream_status": rl.status,
+                        "ms": rl.total_ms,
                     })
                 self.store.append_log_sync(rl.to_record())
                 self._log_result(rl)
@@ -693,6 +738,14 @@ class ProxyEngine:
             h["X-Proxy-Dropped"] = d
         return h
 
+    def _upstream_error_response(self, er: UpstreamResponseError, dropped: Dropped,
+                                 channel: str | None) -> Response:
+        """把上游非 2xx 响应原样交还客户端，仅附加代理可观测头。"""
+        headers = dict(er.passthrough_headers)
+        headers.update(self._hdrs(dropped, channel))
+        return Response(content=er.content or er.text.encode("utf-8"),
+                        status_code=er.status_code, headers=headers)
+
     def _log_result(self, rl: RequestLog) -> None:
         """把请求结果打到控制台（日志页看不到的场景也能追因），非 2xx 为 WARNING。"""
         args = (rl.rid, rl.status, rl.key, rl.endpoint, rl.model,
@@ -735,6 +788,8 @@ class ProxyEngine:
             candidates = self.selector.all_channels()
         tried: set[str] = set()
         last_err = ""
+        last_response_error: UpstreamResponseError | None = None
+        last_error_channel: str | None = None
         attempts_used = 0
         while attempts_used <= self.settings.max_retries:
             ch = await self._pick_with_loadcheck(candidates, tried, rl)
@@ -760,10 +815,22 @@ class ProxyEngine:
             except (httpx.HTTPError, UpstreamError) as e:
                 rl.attempts.append(Attempt(ch["name"], int((time.time() - a_start) * 1000),
                                            "fail", str(e)[:200], addr=_server_addr(ch)))
-                self.selector.on_failure(ch["name"])
+                if _is_channel_fault(e):
+                    self.selector.on_failure(ch["name"])
                 last_err = str(e)[:300]
+                if isinstance(e, UpstreamResponseError):
+                    last_response_error = e
+                    last_error_channel = ch["name"]
                 if not _retryable(e):
                     break
+        if last_response_error is not None:
+            er = last_response_error
+            probe_note = (f" | 探测明细: {rl.loadcheck_detail}"
+                          if rl.loadcheck_detail else "")
+            rl.error = f"upstream {er.status_code}: {er.text[:200]}{probe_note}"
+            rl.client_error = er.text[:300]
+            return self._finish(rl, dropped, self._upstream_error_response(
+                er, dropped, last_error_channel))
         skips = rl.loadcheck_skips
         if attempts_used == 0 and skips:
             msg = f"all upstream channels are busy (load check not passed: {', '.join(skips)})"
