@@ -245,8 +245,8 @@ def test_breaker_cooldown(tmp_clean):
 
     async def run():
         configured_store_add(store, [dict(CH_A), dict(CH_B)])
-        mock.fail_urls["http://up-a/v1/chat/completions"] = 10
-        # threshold=2：SWRR 交替下，3 次请求让 a 累计失败 2 次进入冷却
+        mock.hang_urls.add("http://up-a/v1/chat/completions")  # ConnectError 才计熔断
+        # threshold=2：SWRR 交替下，3 次请求让 a 累计连接失败 2 次进入冷却
         for i in range(3):
             await engine.proxy_chat(
                 "openai_chat",
@@ -257,6 +257,82 @@ def test_breaker_cooldown(tmp_clean):
     a_cooling, b_cooling = asyncio.run(run())
     assert a_cooling and not b_cooling
     asyncio.run(engine.close())
+
+
+def test_breaker_counts_only_connect_failures(tmp_clean):
+    """熔断只认连接建立失败；读超时/5xx 不计，流式包装后仍按原始类型判定。"""
+    from app.engine import _breaker_worthy
+    from app.adapters.base import UpstreamError
+
+    assert _breaker_worthy(httpx.ConnectError("refused")) is True
+    assert _breaker_worthy(httpx.ConnectTimeout("timeout")) is True
+    assert _breaker_worthy(httpx.ReadTimeout("slow")) is False
+    assert _breaker_worthy(httpx.ConnectError("")) is True
+    assert _breaker_worthy(UpstreamError(500, "boom")) is False
+    assert _breaker_worthy(UpstreamError(502, "abort")) is False
+
+    wrapped_connect = UpstreamError(502, "stream error before first chunk")
+    wrapped_connect.__cause__ = httpx.ConnectError("refused")
+    assert _breaker_worthy(wrapped_connect) is True
+    wrapped_timeout = UpstreamError(502, "stream error before first chunk")
+    wrapped_timeout.__cause__ = httpx.ReadTimeout("slow")
+    assert _breaker_worthy(wrapped_timeout) is False
+
+    engine, store, sel = build_engine(tmp_clean, MockUpstream().handler)
+    mock = MockUpstream()
+    engine.client = httpx.AsyncClient(transport=httpx.MockTransport(mock.handler))
+
+    async def run():
+        configured_store_add(store, [dict(CH_A)])
+        mock.fail_urls["http://up-a/v1/chat/completions"] = 10
+        for i in range(3):
+            await engine.proxy_chat("openai_chat",
+                {"model": "gpt-4o-mini",
+                 "messages": [{"role": "user", "content": f"e{i}"}]}, "t")
+        after_500 = sel.is_cooling("a")
+        mock.fail_urls.clear()
+        mock.hang_urls.add("http://up-a/v1/chat/completions")
+        for i in range(3):
+            await engine.proxy_chat("openai_chat",
+                {"model": "gpt-4o-mini",
+                 "messages": [{"role": "user", "content": f"c{i}"}]}, "t")
+        return after_500, sel.is_cooling("a")
+
+    after_500, after_connect = asyncio.run(run())
+    assert after_500 is False, "上游 500 不应计熔断"
+    assert after_connect is True, "ConnectError 连续失败应进冷却"
+    asyncio.run(engine.close())
+
+
+def test_all_channels_cooling_forces_forward(tmp_clean):
+    """全部候选熔断冷却时，降级强制选一个渠道转发，不返回 503。"""
+    mock = MockUpstream()
+    engine, store, sel = build_engine(tmp_clean, mock.handler)
+
+    async def run():
+        configured_store_add(store, [dict(CH_A), dict(CH_B)])
+        for c in store.config["channels"]:
+            b = store.state.setdefault("breakers", {}).setdefault(
+                c["name"], {"fails": 0, "cooldown_until": 0})
+            b["cooldown_until"] = time.time() + 5
+        async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(
+                    app=create_service_app(engine, store, make_settings(tmp_clean))),
+                base_url="http://data",
+                headers={"Authorization": "Bearer sk-proxy-test"}) as c:
+            chat = await c.post("/v1/chat/completions", json={
+                "model": "gpt-4o-mini",
+                "messages": [{"role": "user", "content": "hi"}]})
+        logs, _ = store.read_logs()
+        await engine.close()
+        return chat, logs
+
+    chat, logs = asyncio.run(run())
+    assert chat.status_code == 200, chat.text
+    final = [r for r in logs if r.get("phase") == "done"][-1]
+    assert final["breaker_forced"] is True, final
+    assert final["channel"] in ("a", "b"), final
+    assert final["attempts"] and final["attempts"][-1]["outcome"] == "ok", final
 
 
 # ---------- 4. 会话粘性：同链哈希绑定同渠道 ----------

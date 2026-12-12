@@ -117,6 +117,7 @@ class RequestLog:
     session_backtrack: int = 0   # 命中前实际回溯的层级数
     disconnect: str = ""         # 客户端提前断开说明
     phase: str = "done"          # streaming=首帧已转发的进行中快照 / done=最终结果
+    breaker_forced: bool = False # 全部候选熔断冷却时，降级强制选一个渠道转发
 
     def to_record(self, channel: str | None = None, addr: str = "") -> dict:
         # channel/addr 用于「进行中快照」：此时上游请求还没发出，attempts 为空，
@@ -150,6 +151,7 @@ class RequestLog:
             "session_backtrack": self.session_backtrack,
             "disconnect": self.disconnect,
             "phase": self.phase,
+            "breaker_forced": self.breaker_forced,
             "attempts": attempts,
         }
 
@@ -220,14 +222,21 @@ def _retryable(e: Exception) -> bool:
     return status in RETRYABLE_STATUS
 
 
-def _is_channel_fault(e: Exception) -> bool:
-    """是否计入渠道熔断：4xx 是请求/限流问题，不代表渠道故障（忙 ≠ 故障）。
+def _breaker_worthy(e: BaseException) -> bool:
+    """仅「连接建立失败」计入熔断：ConnectError / ConnectTimeout。
 
-    只有 5xx 与网络/超时/流故障才让渠道进入冷却，避免一个上游 400/404
-    把健康渠道打进熔断。无 status_code 的异常（httpx 网络错误等）按故障计。
+    读超时、上游 5xx、流中断等不代表渠道不可达，不能把健康渠道打进冷却；
+    否则一次慢请求就会让唯一渠道进入熔断，后续请求全部拿到空错误。
+    流式首帧前的原始异常经 raise ... from 保留在异常链里，这里一并检查。
     """
-    status = getattr(e, "status_code", 0)
-    return not (400 <= status < 500)
+    cur: BaseException | None = e
+    depth = 0
+    while cur is not None and depth < 8:
+        if isinstance(cur, (httpx.ConnectError, httpx.ConnectTimeout)):
+            return True
+        cur = cur.__cause__ or cur.__context__
+        depth += 1
+    return False
 
 
 def _sse_error(endpoint_name: str, message: str, *, done: bool = True) -> str:
@@ -333,7 +342,20 @@ class ProxyEngine:
         被跳过的渠道记入 rl.loadcheck_skips（不计熔断、不消耗重试预算）。
         未配置 load_check 的渠道恒放行。
         """
-        ch = self.selector.pick(candidates, exclude=tried)
+        def pick_one() -> dict | None:
+            got = self.selector.pick(candidates, exclude=tried)
+            if got is None:
+                remaining = [c for c in candidates if c["name"] not in tried]
+                if remaining and all(self.selector.is_cooling(c["name"]) for c in remaining):
+                    # 全部未尝试的候选都在熔断冷却：降级忽略冷却强行选一个，
+                    # 宁可试一次也不全站拒服（熔断只应暂时摘除，不应导致无渠道可用）。
+                    got = self.selector.pick(candidates, exclude=tried,
+                                             ignore_cooling=True)
+                    if got is not None:
+                        rl.breaker_forced = True
+            return got
+
+        ch = pick_one()
         while ch is not None and LoadChecker.enabled(ch):
             p_start = time.time()
             ok, detail = await self.load_checker.check(ch)
@@ -357,7 +379,7 @@ class ProxyEngine:
                 sep = "; " if rl.loadcheck_detail else ""
                 rl.loadcheck_detail += f"{sep}{ch['name']}: {detail[:120]}"
             tried.add(ch["name"])
-            ch = self.selector.pick(candidates, exclude=tried)
+            ch = pick_one()
         return ch
 
     # ---------- chat 主入口 ----------
@@ -470,7 +492,7 @@ class ProxyEngine:
                 ms = int((time.time() - a_start) * 1000)
                 rl.attempts.append(Attempt(name, ms, "fail", _exc_text(e)[:200],
                                            addr=_server_addr(ch)))
-                if _is_channel_fault(e):
+                if _breaker_worthy(e):
                     self.selector.on_failure(name)
                 last_err = _exc_text(e)[:300]
                 if isinstance(e, UpstreamResponseError):
@@ -554,12 +576,15 @@ class ProxyEngine:
             raise UpstreamError(408, f"stream idle timeout waiting first chunk ({sit}s)")
         except (UpstreamError, UpstreamStreamError, httpx.HTTPError) as e:
             await resp.aclose()
-            raise (e if isinstance(e, UpstreamError)
-                   else UpstreamError(502, f"stream error before first chunk: {_exc_text(e)}"))
+            if isinstance(e, UpstreamError):
+                raise
+            # from e 保留原始类型，供 _breaker_worthy 识别 ConnectError/ConnectTimeout
+            raise UpstreamError(
+                502, f"stream error before first chunk: {_exc_text(e)}") from e
         except Exception as e:  # noqa: BLE001 转换层 bug 也当作可重试的上游流故障
             await resp.aclose()
             raise UpstreamError(
-                502, f"stream transform error before first chunk: {_exc_text(e)}")
+                502, f"stream transform error before first chunk: {_exc_text(e)}") from e
 
         # 首帧成功：确认渠道可用 + 会话绑定 + 记一次成功尝试
         name = ch["name"]
@@ -815,7 +840,7 @@ class ProxyEngine:
             except (httpx.HTTPError, UpstreamError) as e:
                 rl.attempts.append(Attempt(ch["name"], int((time.time() - a_start) * 1000),
                                            "fail", str(e)[:200], addr=_server_addr(ch)))
-                if _is_channel_fault(e):
+                if _breaker_worthy(e):
                     self.selector.on_failure(ch["name"])
                 last_err = str(e)[:300]
                 if isinstance(e, UpstreamResponseError):

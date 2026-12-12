@@ -92,14 +92,18 @@ class ChannelSelector:
             self._persist_state()
 
     # ---------- SWRR ----------
-    def pick(self, candidates: list[dict], exclude: set[str] | None = None) -> dict | None:
+    def pick(self, candidates: list[dict], exclude: set[str] | None = None,
+             ignore_cooling: bool = False) -> dict | None:
         """在候选集中做平滑加权轮询，跳过熔断冷却与已尝试渠道。
 
-        返回 None 表示没有可用渠道（调用方需区分：全部冷却 vs 无匹配）。
+        ignore_cooling=True 用于「全部渠道都在冷却」时的降级：忽略熔断状态
+        强行选一个转发，避免全站熔断导致无渠道可用。
+        返回 None 表示没有可选渠道（排除集已覆盖全部候选）。
         """
         exclude = exclude or set()
         pool = [c for c in candidates
-                if c["name"] not in exclude and not self.is_cooling(c["name"])]
+                if c["name"] not in exclude
+                and (ignore_cooling or not self.is_cooling(c["name"]))]
         if not pool:
             return None
         swrr = self.store.state.setdefault("swrr", {})
@@ -137,3 +141,4 @@ class ChannelSelector:
 
     def all_cooling(self, candidates: list[dict]) -> bool:
         return bool(candidates) and all(self.is_cooling(c["name"]) for c in candidates)
+
