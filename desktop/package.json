@@ -1,7 +1,7 @@
 {
   "name": "llm-proxy-desktop",
   "productName": "LLM Proxy Desktop",
-  "version": "0.1.3",
+  "version": "0.1.3+1",
   "description": "LLM Proxy 桌面版",
   "main": "main.js",
   "author": "codedad1983",
@@ -75,7 +75,7 @@
       "createStartMenuShortcut": true,
       "shortcutName": "LLM Proxy Desktop",
       "uninstallDisplayName": "LLM Proxy Desktop",
-      "artifactName": "${name}-setup-${version}.${ext}",
+      "artifactName": "${name}-setup-0.1.3.1.${ext}",
       "include": "build/installer.nsh",
       "warningsAsErrors": false
     },
